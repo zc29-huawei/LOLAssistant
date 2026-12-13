@@ -1,0 +1,31 @@
+from __future__ import annotations
+
+from typing import Any, Literal, TypedDict
+
+
+class RAGGraphState(TypedDict, total=False):
+    # Input
+    user_query: str
+
+    # Query analysis & retry state
+    search_query: str
+    rewritten_queries: list[dict[str, Any]]
+    retry_count: int
+
+    # Retrieval & parent hydration
+    retrieved_children: list[dict[str, Any]]
+    recalled_parents: list[dict[str, Any]]
+
+    # Reranking & routing
+    reranked_parents: list[dict[str, Any]]
+    selected_parents: list[dict[str, Any]]
+    route_decision: Literal[
+        "answered", "retried_and_answered", "fallback_no_evidence"
+    ]
+
+    # Output & engineering observability
+    final_answer: str
+    citations: list[dict[str, Any]]
+    node_timings_ms: dict[str, int]
+    total_latency_ms: int
+    trace_id: str

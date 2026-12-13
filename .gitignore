@@ -1,0 +1,38 @@
+# Environment & secrets
+.env
+.env.local
+
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Local storage & model caches
+storage/
+*.db
+*.sqlite3
+
+# Runtime data artifacts (keep .gitkeep and seed_docs)
+data/uploads/*
+!data/uploads/.gitkeep
+data/cleaned/*
+!data/cleaned/.gitkeep
+data/extracted_urls/*
+!data/extracted_urls/.gitkeep
+
+# Frontend
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+
+# OS & Editors
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

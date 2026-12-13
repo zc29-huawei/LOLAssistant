@@ -1,0 +1,11 @@
+@import "tailwindcss";
+
+@layer base {
+  body {
+    font-family: "Inter", "PingFang SC", "Microsoft YaHei", system-ui, -apple-system, sans-serif;
+  }
+}
+
+.hextech-glow {
+  box-shadow: 0 0 0 1px rgba(56, 189, 248, 0.16), 0 10px 30px -15px rgba(14, 165, 233, 0.35);
+}

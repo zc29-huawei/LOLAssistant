@@ -1,0 +1,179 @@
+from __future__ import annotations
+
+from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
+from pydantic import BaseModel
+from sqlalchemy import select
+from sqlalchemy.orm import selectinload
+
+from app.api.deps import AppServices
+from app.db.models import Document, ParentChunk
+from app.ingestion.indexer import ChunkParams, DuplicateDocumentError
+from app.ingestion.url_extractor import read_archive_file
+
+router = APIRouter(prefix="/api/documents", tags=["Stage 2: Documents & Ingestion"])
+
+
+class IngestServerFileRequest(BaseModel):
+    filename: str
+    source: str = "extracted"  # "extracted" or "seed"
+    parent_chunk_size: int = 800
+    parent_chunk_overlap: int = 100
+    child_chunk_size: int = 200
+    child_chunk_overlap: int = 30
+    force_overwrite: bool = False
+
+
+def _serialize_document_summary(doc: Document) -> dict:
+    return {
+        "id": doc.id,
+        "filename": doc.filename,
+        "title": (doc.chunk_config or {}).get("title") or doc.filename,
+        "file_ext": doc.file_ext,
+        "file_hash": doc.file_hash,
+        "source_url": doc.source_url,
+        "raw_file_path": doc.raw_file_path,
+        "cleaned_md_path": doc.cleaned_md_path,
+        "raw_char_count": doc.raw_char_count,
+        "cleaned_char_count": doc.cleaned_char_count,
+        "chunk_config": doc.chunk_config,
+        "parent_count": doc.parent_count,
+        "child_count": doc.child_count,
+        "status": doc.status,
+        "error_message": doc.error_message,
+        "created_at": doc.created_at.isoformat() if doc.created_at else None,
+    }
+
+
+@router.post("/upload")
+async def upload_document(
+    request: Request,
+    file: UploadFile = File(...),
+    parent_chunk_size: int = Form(800),
+    parent_chunk_overlap: int = Form(100),
+    child_chunk_size: int = Form(200),
+    child_chunk_overlap: int = Form(30),
+    force_overwrite: bool = Form(False),
+):
+    services: AppServices = request.app.state.services
+    if not file.filename:
+        raise HTTPException(status_code=400, detail="上传文件缺少文件名。")
+    file_bytes = await file.read()
+    if not file_bytes:
+        raise HTTPException(status_code=400, detail="上传文件为空。")
+
+    params = ChunkParams(
+        parent_chunk_size=parent_chunk_size,
+        parent_chunk_overlap=parent_chunk_overlap,
+        child_chunk_size=child_chunk_size,
+        child_chunk_overlap=child_chunk_overlap,
+    )
+
+    with services.session_factory() as db:
+        try:
+            doc = services.indexer.ingest_bytes(
+                db=db,
+                filename=file.filename,
+                file_bytes=file_bytes,
+                chunk_params=params,
+                force_overwrite=force_overwrite,
+            )
+            return _serialize_document_summary(doc)
+        except DuplicateDocumentError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"文档入库失败: {exc}") from exc
+
+
+@router.post("/ingest-server-file")
+def ingest_server_file(payload: IngestServerFileRequest, request: Request):
+    """Developer convenience: submit an already-extracted or seed local .md file through the unified Stage 2 pipeline."""
+    services: AppServices = request.app.state.services
+    target_dir = (
+        services.settings.extracted_urls_dir
+        if payload.source == "extracted"
+        else services.settings.seed_docs_dir
+    )
+    try:
+        path, _ = read_archive_file(target_dir, payload.filename)
+    except (ValueError, FileNotFoundError) as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    params = ChunkParams(
+        parent_chunk_size=payload.parent_chunk_size,
+        parent_chunk_overlap=payload.parent_chunk_overlap,
+        child_chunk_size=payload.child_chunk_size,
+        child_chunk_overlap=payload.child_chunk_overlap,
+    )
+    with services.session_factory() as db:
+        try:
+            doc = services.indexer.ingest_bytes(
+                db=db,
+                filename=path.name,
+                file_bytes=path.read_bytes(),
+                chunk_params=params,
+                force_overwrite=payload.force_overwrite,
+            )
+            return _serialize_document_summary(doc)
+        except DuplicateDocumentError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"文档入库失败: {exc}") from exc
+
+
+@router.get("")
+def list_documents(request: Request):
+    services: AppServices = request.app.state.services
+    with services.session_factory() as db:
+        docs = db.scalars(select(Document).order_by(Document.created_at.desc())).all()
+        return {"documents": [_serialize_document_summary(d) for d in docs]}
+
+
+@router.get("/{doc_id}")
+def get_document_detail(doc_id: str, request: Request):
+    services: AppServices = request.app.state.services
+    with services.session_factory() as db:
+        doc = db.scalar(
+            select(Document)
+            .where(Document.id == doc_id)
+            .options(selectinload(Document.parent_chunks).selectinload(ParentChunk.child_chunks))
+        )
+        if doc is None:
+            raise HTTPException(status_code=404, detail="文档不存在。")
+
+        summary = _serialize_document_summary(doc)
+        summary["cleaned_content"] = doc.cleaned_content
+        summary["parent_chunks"] = [
+            {
+                "id": p.id,
+                "chunk_index": p.chunk_index,
+                "section_path": p.section_path,
+                "content": p.content,
+                "char_count": p.char_count,
+                "child_chunks": [
+                    {
+                        "id": c.id,
+                        "chunk_index": c.chunk_index,
+                        "raw_content": c.raw_content,
+                        "embedded_content": c.embedded_content,
+                        "char_count": c.char_count,
+                    }
+                    for c in p.child_chunks
+                ],
+            }
+            for p in doc.parent_chunks
+        ]
+        return summary
+
+
+@router.delete("/{doc_id}")
+def delete_document(doc_id: str, request: Request):
+    services: AppServices = request.app.state.services
+    with services.session_factory() as db:
+        deleted = services.indexer.delete_document(db, doc_id)
+        if not deleted:
+            raise HTTPException(status_code=404, detail="文档不存在。")
+        return {"deleted": True, "doc_id": doc_id}
