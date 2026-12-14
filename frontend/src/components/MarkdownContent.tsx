@@ -1,21 +1,24 @@
-import { Fragment, type ReactNode } from 'react'
+import { Component, Fragment, type ReactNode } from 'react'
 
 interface MarkdownContentProps {
   content: string
   className?: string
 }
 
-const INLINE_TOKEN_RE =
-  /(`[^`\n]+`|\*\*[^*\n]+?\*\*|\*[^*\n]+?\*|\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)|\[(\d+)\])/g
+const INLINE_TOKEN_SOURCE =
+  '(`[^`\\n]+`|\\*\\*(.+?)\\*\\*|\\*([^\\*\\n]+?)\\*|\\[([^\\]\\n]+)\\]\\((https?:\\/\\/[^\\s)]+)\\)|\\[(\\d+)\\])'
 
-function renderInline(text: string, keyPrefix: string): ReactNode[] {
+function renderInline(text: string, keyPrefix: string, depth = 0): ReactNode[] {
+  if (!text) return []
+  if (depth > 4) return [text]
+
+  const tokenRe = new RegExp(INLINE_TOKEN_SOURCE, 'g')
   const nodes: ReactNode[] = []
   let lastIdx = 0
   let match: RegExpExecArray | null
   let tokenIdx = 0
 
-  INLINE_TOKEN_RE.lastIndex = 0
-  while ((match = INLINE_TOKEN_RE.exec(text)) !== null) {
+  while ((match = tokenRe.exec(text)) !== null) {
     if (match.index > lastIdx) {
       nodes.push(text.slice(lastIdx, match.index))
     }
@@ -32,37 +35,37 @@ function renderInline(text: string, keyPrefix: string): ReactNode[] {
           {full.slice(1, -1)}
         </code>,
       )
-    } else if (full.startsWith('**') && full.endsWith('**')) {
+    } else if (match[2] !== undefined) {
       nodes.push(
         <strong key={key} className="font-semibold text-amber-200">
-          {renderInline(full.slice(2, -2), `${key}-b`)}
+          {renderInline(match[2], `${key}-b`, depth + 1)}
         </strong>,
       )
-    } else if (full.startsWith('*') && full.endsWith('*')) {
+    } else if (match[3] !== undefined) {
       nodes.push(
         <em key={key} className="italic text-slate-100">
-          {full.slice(1, -1)}
+          {renderInline(match[3], `${key}-i`, depth + 1)}
         </em>,
       )
-    } else if (match[2] && match[3]) {
+    } else if (match[4] && match[5]) {
       nodes.push(
         <a
           key={key}
-          href={match[3]}
+          href={match[5]}
           target="_blank"
           rel="noopener noreferrer"
           className="text-cyan-300 underline decoration-cyan-500/50 underline-offset-2 hover:text-cyan-200"
         >
-          {match[2]}
+          {match[4]}
         </a>,
       )
-    } else if (match[4]) {
+    } else if (match[6]) {
       nodes.push(
         <span
           key={key}
           className="mx-0.5 inline-flex items-center rounded bg-cyan-500/20 px-1.5 py-0.2 font-mono text-[11px] font-semibold text-cyan-300 ring-1 ring-cyan-500/40"
         >
-          [{match[4]}]
+          [{match[6]}]
         </span>,
       )
     } else {
@@ -70,6 +73,9 @@ function renderInline(text: string, keyPrefix: string): ReactNode[] {
     }
 
     lastIdx = match.index + full.length
+    if (tokenRe.lastIndex === match.index) {
+      tokenRe.lastIndex++
+    }
   }
 
   if (lastIdx < text.length) {
@@ -83,7 +89,7 @@ function isTableDivider(line: string): boolean {
   if (!trimmed.includes('|')) return false
   const inner = trimmed.replace(/^\|/, '').replace(/\|$/, '')
   const cells = inner.split('|').map((c) => c.trim())
-  return cells.length >= 1 && cells.every((c) => /^:?-{3,}:?$/.test(c))
+  return cells.length >= 1 && cells.every((c) => /^:?-{1,}:?$/.test(c))
 }
 
 function splitTableRow(line: string): string[] {
@@ -97,8 +103,44 @@ const UL_RE = /^(\s*)[-*+]\s+(.+)$/
 const OL_RE = /^(\s*)(\d+)[.、)]\s+(.+)$/
 const FENCE_RE = /^\s*(`{3,}|~{3,})(.*)$/
 
-export function MarkdownContent({ content, className = '' }: MarkdownContentProps) {
-  const lines = content.replace(/\r\n/g, '\n').replace(/\r/g, '\n').split('\n')
+interface ErrorBoundaryProps {
+  fallbackText: string
+  className?: string
+  children: ReactNode
+}
+
+interface ErrorBoundaryState {
+  hasError: boolean
+}
+
+class MarkdownErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundaryState> {
+  state: ErrorBoundaryState = { hasError: false }
+
+  static getDerivedStateFromError(): ErrorBoundaryState {
+    return { hasError: true }
+  }
+
+  componentDidUpdate(prevProps: ErrorBoundaryProps) {
+    if (this.state.hasError && prevProps.fallbackText !== this.props.fallbackText) {
+      this.setState({ hasError: false })
+    }
+  }
+
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div className={`whitespace-pre-wrap text-sm leading-7 text-slate-200 ${this.props.className ?? ''}`}>
+          {this.props.fallbackText}
+        </div>
+      )
+    }
+    return this.props.children
+  }
+}
+
+function MarkdownContentInner({ content, className = '' }: MarkdownContentProps) {
+  const safeContent = String(content ?? '')
+  const lines = safeContent.replace(/\r\n/g, '\n').replace(/\r/g, '\n').split('\n')
   const blocks: ReactNode[] = []
   let i = 0
   let blockKey = 0
@@ -329,4 +371,13 @@ export function MarkdownContent({ content, className = '' }: MarkdownContentProp
   }
 
   return <div className={`space-y-3 text-sm text-slate-200 ${className}`}>{blocks}</div>
+}
+
+export function MarkdownContent({ content, className = '' }: MarkdownContentProps) {
+  const safeContent = String(content ?? '')
+  return (
+    <MarkdownErrorBoundary fallbackText={safeContent} className={className}>
+      <MarkdownContentInner content={safeContent} className={className} />
+    </MarkdownErrorBoundary>
+  )
 }
