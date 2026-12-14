@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 import logging
+import time
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
@@ -18,10 +19,12 @@ from app.config import Settings, get_settings
 from app.db.models import Base
 from app.db.qdrant_store import QdrantStore
 from app.db.session import configure_database, get_engine
+from app.logging_config import setup_logging
 from app.models.bge_embedder import BGEEmbedder, EmbedderProtocol
 from app.models.bge_reranker import BGEReranker, RerankerProtocol
 from app.models.llm_client import LLMClient, LLMClientProtocol
 
+setup_logging()
 logger = logging.getLogger(__name__)
 
 
@@ -32,6 +35,7 @@ def create_app(
     reranker: RerankerProtocol | None = None,
     llm_client: LLMClientProtocol | None = None,
 ) -> FastAPI:
+    setup_logging()
     cfg = settings or get_settings()
     cfg.ensure_data_dirs()
 
@@ -52,15 +56,28 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
+        logger.info("========== LOLassistent 后端启动中 ==========")
+        logger.info(
+            "配置概览 | DB=%s | Qdrant=%s(%s) | Device=%s | LLM=%s(已配置=%s)",
+            cfg.database_url.split("@")[-1],
+            cfg.qdrant_mode,
+            cfg.qdrant_collection,
+            emb.device_info(),
+            cfg.llm_model,
+            llm.is_configured(),
+        )
         try:
             Base.metadata.create_all(bind=get_engine())
-        except Exception as exc:
-            logger.warning("Database initialization deferred/failed on startup: %s", exc)
+            logger.info("[Startup] 数据库表初始化完成")
+        except Exception:
+            logger.exception("[Startup] 数据库初始化失败（请检查 PostgreSQL 服务是否启动）")
         try:
             store.ensure_collection()
-        except Exception as exc:
-            logger.warning("Qdrant collection initialization deferred/failed on startup: %s", exc)
+            logger.info("[Startup] Qdrant Collection '%s' 就绪", cfg.qdrant_collection)
+        except Exception:
+            logger.exception("[Startup] Qdrant Collection 初始化失败（请检查 Qdrant 服务是否启动）")
         yield
+        logger.info("========== LOLassistent 后端已停止 ==========")
 
     app = FastAPI(
         title="LOLassistent — 海克斯大乱斗 RAG 决策助手",
@@ -76,6 +93,51 @@ def create_app(
         allow_methods=["*"],
         allow_headers=["*"],
     )
+
+    @app.middleware("http")
+    async def log_requests_middleware(request: Request, call_next):
+        if not request.url.path.startswith("/api"):
+            return await call_next(request)
+        t0 = time.perf_counter()
+        query_str = f"?{request.url.query}" if request.url.query else ""
+        logger.info(">>> [API START] %s %s%s", request.method, request.url.path, query_str)
+        try:
+            response = await call_next(request)
+        except Exception:
+            elapsed_ms = int((time.perf_counter() - t0) * 1000)
+            logger.exception(
+                "!!! [API UNHANDLED ERROR] %s %s (%dms)",
+                request.method,
+                request.url.path,
+                elapsed_ms,
+            )
+            raise
+        elapsed_ms = int((time.perf_counter() - t0) * 1000)
+        if response.status_code >= 500:
+            logger.error(
+                "<<< [API ERROR] %s %s -> %d (%dms)",
+                request.method,
+                request.url.path,
+                response.status_code,
+                elapsed_ms,
+            )
+        elif response.status_code >= 400:
+            logger.warning(
+                "<<< [API WARN ] %s %s -> %d (%dms)",
+                request.method,
+                request.url.path,
+                response.status_code,
+                elapsed_ms,
+            )
+        else:
+            logger.info(
+                "<<< [API DONE ] %s %s -> %d (%dms)",
+                request.method,
+                request.url.path,
+                response.status_code,
+                elapsed_ms,
+            )
+        return response
 
     app.include_router(extractor_router)
     app.include_router(documents_router)

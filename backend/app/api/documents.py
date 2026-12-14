@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import logging
+
 from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
 from pydantic import BaseModel
 from sqlalchemy import select
@@ -10,6 +12,7 @@ from app.db.models import Document, ParentChunk
 from app.ingestion.indexer import ChunkParams, DuplicateDocumentError
 from app.ingestion.url_extractor import read_archive_file
 
+logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/documents", tags=["Stage 2: Documents & Ingestion"])
 
 
@@ -68,6 +71,17 @@ async def upload_document(
         child_chunk_overlap=child_chunk_overlap,
     )
 
+    logger.info(
+        "[Documents] 开始上传入库 | filename=%s | size=%d bytes | parent=%d/%d | child=%d/%d | overwrite=%s",
+        file.filename,
+        len(file_bytes),
+        parent_chunk_size,
+        parent_chunk_overlap,
+        child_chunk_size,
+        child_chunk_overlap,
+        force_overwrite,
+    )
+
     with services.session_factory() as db:
         try:
             doc = services.indexer.ingest_bytes(
@@ -79,10 +93,13 @@ async def upload_document(
             )
             return _serialize_document_summary(doc)
         except DuplicateDocumentError as exc:
+            logger.warning("[Documents] 重复文档拦截 (%s): %s", file.filename, exc)
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         except ValueError as exc:
+            logger.warning("[Documents] 文档解析/切分校验失败 (%s): %s", file.filename, exc)
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except Exception as exc:
+            logger.exception("[Documents] 文档上传入库异常 (%s)", file.filename)
             raise HTTPException(status_code=500, detail=f"文档入库失败: {exc}") from exc
 
 
@@ -106,6 +123,12 @@ def ingest_server_file(payload: IngestServerFileRequest, request: Request):
         child_chunk_size=payload.child_chunk_size,
         child_chunk_overlap=payload.child_chunk_overlap,
     )
+    logger.info(
+        "[Documents] 开始归档文件入库 | source=%s | filename=%s | overwrite=%s",
+        payload.source,
+        payload.filename,
+        payload.force_overwrite,
+    )
     with services.session_factory() as db:
         try:
             doc = services.indexer.ingest_bytes(
@@ -117,10 +140,13 @@ def ingest_server_file(payload: IngestServerFileRequest, request: Request):
             )
             return _serialize_document_summary(doc)
         except DuplicateDocumentError as exc:
+            logger.warning("[Documents] 重复文档拦截 (%s): %s", payload.filename, exc)
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         except ValueError as exc:
+            logger.warning("[Documents] 归档文件校验失败 (%s): %s", payload.filename, exc)
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except Exception as exc:
+            logger.exception("[Documents] 归档文件入库异常 (%s)", payload.filename)
             raise HTTPException(status_code=500, detail=f"文档入库失败: {exc}") from exc
 
 
@@ -172,8 +198,15 @@ def get_document_detail(doc_id: str, request: Request):
 @router.delete("/{doc_id}")
 def delete_document(doc_id: str, request: Request):
     services: AppServices = request.app.state.services
+    logger.info("[Documents] 开始级联删除文档 doc_id=%s", doc_id)
     with services.session_factory() as db:
-        deleted = services.indexer.delete_document(db, doc_id)
+        try:
+            deleted = services.indexer.delete_document(db, doc_id)
+        except Exception as exc:
+            logger.exception("[Documents] 级联删除文档异常 doc_id=%s", doc_id)
+            raise HTTPException(status_code=500, detail=f"删除文档失败: {exc}") from exc
         if not deleted:
+            logger.warning("[Documents] 删除失败，文档不存在 doc_id=%s", doc_id)
             raise HTTPException(status_code=404, detail="文档不存在。")
+        logger.info("[Documents] 级联删除完成 doc_id=%s", doc_id)
         return {"deleted": True, "doc_id": doc_id}

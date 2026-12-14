@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import logging
+
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
@@ -11,6 +13,7 @@ from app.ingestion.url_extractor import (
     read_archive_file,
 )
 
+logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/extractor", tags=["Stage 1: URL Extractor"])
 
 
@@ -21,13 +24,22 @@ class ExtractUrlRequest(BaseModel):
 @router.post("/extract-url")
 def extract_url(payload: ExtractUrlRequest, request: Request):
     services: AppServices = request.app.state.services
+    logger.info("[Extractor] 开始提取网页 URL: %s", payload.url)
     try:
         info = extract_url_to_markdown(payload.url, services.settings.extracted_urls_dir)
     except ValueError as exc:
+        logger.warning("[Extractor] URL 提取校验/正文失败 (%s): %s", payload.url, exc)
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
+        logger.exception("[Extractor] 抓取网页异常 (%s)", payload.url)
         raise HTTPException(status_code=502, detail=f"抓取网页失败: {exc}") from exc
 
+    logger.info(
+        "[Extractor] 网页提取完成 | title=%s | chars=%d | saved=%s",
+        info.title,
+        info.char_count,
+        info.local_path,
+    )
     return {
         "filename": info.filename,
         "local_path": info.local_path,

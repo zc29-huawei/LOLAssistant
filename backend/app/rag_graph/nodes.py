@@ -55,6 +55,7 @@ class RAGGraphNodes:
     def analyze_query(self, state: RAGGraphState) -> dict[str, Any]:
         t0 = time.perf_counter()
         user_query = state["user_query"].strip()
+        logger.info("[RAG][analyze_query] 开始解析提问 | user_query=%s", user_query)
         expanded_query, matched_aliases = _apply_alias_expansion(user_query)
 
         final_search_query = expanded_query
@@ -71,9 +72,15 @@ class RAGGraphNodes:
                     final_search_query = llm_rewritten.splitlines()[0].strip()
                     method = "llm+alias_rules"
             except Exception as exc:
-                logger.warning("LLM query normalization failed, using alias expansion: %s", exc)
+                logger.exception("[RAG][analyze_query] LLM 改写失败，降级使用规则别名扩展: %s", exc)
 
         elapsed_ms = int((time.perf_counter() - t0) * 1000)
+        logger.info(
+            "[RAG][analyze_query] 完成 (%dms) | method=%s | search_query=%s",
+            elapsed_ms,
+            method,
+            final_search_query,
+        )
         timings = dict(state.get("node_timings_ms") or {})
         timings["analyze_query"] = elapsed_ms
 
@@ -96,6 +103,11 @@ class RAGGraphNodes:
     def retrieve_children(self, state: RAGGraphState) -> dict[str, Any]:
         t0 = time.perf_counter()
         search_query = state["search_query"]
+        logger.info(
+            "[RAG][retrieve_children] 开始 Qdrant 混合检索 | attempt=%d | query=%s",
+            state.get("retry_count", 0) + 1,
+            search_query,
+        )
         encoded = self.embedder.encode_texts([search_query])[0]
 
         hits = self.qdrant_store.hybrid_search_children(
@@ -131,6 +143,12 @@ class RAGGraphNodes:
             )
 
         elapsed_ms = int((time.perf_counter() - t0) * 1000)
+        logger.info(
+            "[RAG][retrieve_children] 完成 (%dms) | 命中子块=%d | Top1 RRF=%.4f",
+            elapsed_ms,
+            len(enriched_hits),
+            enriched_hits[0]["rrf_score"] if enriched_hits else 0.0,
+        )
         timings = dict(state.get("node_timings_ms") or {})
         key = (
             "retrieve_children"
@@ -200,6 +218,11 @@ class RAGGraphNodes:
                 )
 
         elapsed_ms = int((time.perf_counter() - t0) * 1000)
+        logger.info(
+            "[RAG][fetch_parents] 完成 (%dms) | 去重召回父块=%d",
+            elapsed_ms,
+            len(recalled_parents),
+        )
         timings = dict(state.get("node_timings_ms") or {})
         key = (
             "fetch_parents"
@@ -239,6 +262,15 @@ class RAGGraphNodes:
         selected = [p for p in reranked if p["passed_threshold"]][:top_k]
 
         elapsed_ms = int((time.perf_counter() - t0) * 1000)
+        top_score = reranked[0]["rerank_score"] if reranked else 0.0
+        logger.info(
+            "[RAG][rerank_parents] 完成 (%dms) | 候选父块=%d | 达标入选=%d | Top1=%.4f (阈值=%.2f)",
+            elapsed_ms,
+            len(reranked),
+            len(selected),
+            top_score,
+            threshold,
+        )
         timings = dict(state.get("node_timings_ms") or {})
         key = (
             "rerank_parents"
@@ -256,9 +288,12 @@ class RAGGraphNodes:
     def route_after_rerank(self, state: RAGGraphState) -> str:
         selected = state.get("selected_parents") or []
         if selected:
+            logger.info("[RAG][router] 路由 -> generate_advice (达标证据=%d)", len(selected))
             return "generate_advice"
         if state.get("retry_count", 0) < 1:
+            logger.warning("[RAG][router] 未命中达标证据，路由 -> rewrite_query (触发第 1 次改写重试)")
             return "rewrite_query"
+        logger.warning("[RAG][router] 重试后仍无达标证据，路由 -> generate_fallback (防幻觉兜底)")
         return "generate_fallback"
 
     def rewrite_query(self, state: RAGGraphState) -> dict[str, Any]:
@@ -333,6 +368,11 @@ class RAGGraphNodes:
         evidence_text = "\n\n---\n\n".join(evidence_blocks)
         user_prompt = f"玩家问题：{user_query}\n\n【知识库参考证据】\n{evidence_text}"
 
+        logger.info(
+            "[RAG][generate_advice] 开始生成海克斯建议 | 证据父块=%d | llm_configured=%s",
+            len(selected_parents),
+            self.llm_client.is_configured(),
+        )
         if self.llm_client.is_configured():
             answer = self.llm_client.chat(
                 system_prompt=ADVICE_SYSTEM_PROMPT,
@@ -413,6 +453,12 @@ class RAGGraphNodes:
             db.refresh(trace)
             trace_id = trace.id
 
+        logger.info(
+            "[RAG][persist_trace] Trace 已落库 | trace_id=%s | route=%s | total=%dms",
+            trace_id,
+            trace.route_decision,
+            total_latency_ms,
+        )
         return {
             "trace_id": trace_id,
             "total_latency_ms": total_latency_ms,

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import time
 from typing import Protocol
 
 from app.config import Settings, get_settings
@@ -32,11 +33,17 @@ class BGEReranker:
 
         device, cuda_ok = resolve_device(self.settings.model_device)
         use_fp16 = bool(self.settings.model_use_fp16 and cuda_ok)
-        logger.info("Loading reranker model %s on %s ...", self.settings.reranker_model, device)
+        t0 = time.perf_counter()
+        logger.info("[Reranker] 开始加载本地重排模型 %s | device=%s ...", self.settings.reranker_model, device)
         self._model = FlagReranker(
             self.settings.reranker_model,
             use_fp16=use_fp16,
             device=device,
+        )
+        logger.info(
+            "[Reranker] 本地重排模型加载完成 | model=%s | elapsed=%dms",
+            self.settings.reranker_model,
+            int((time.perf_counter() - t0) * 1000),
         )
         return self._model
 
@@ -44,10 +51,20 @@ class BGEReranker:
         if not passages:
             return []
         model = self._load()
+        t0 = time.perf_counter()
+        logger.info("[Reranker] 开始重排打分 | passages=%d", len(passages))
         pairs = [[query, passage] for passage in passages]
         raw_scores = model.compute_score(pairs, normalize=True)
 
         # FlagReranker returns a scalar float when given a single pair, and a list otherwise
         if isinstance(raw_scores, (int, float)):
-            return [float(raw_scores)]
-        return [float(score) for score in raw_scores]
+            scores = [float(raw_scores)]
+        else:
+            scores = [float(score) for score in raw_scores]
+        logger.info(
+            "[Reranker] 重排打分完成 | passages=%d | max_score=%.4f | elapsed=%dms",
+            len(passages),
+            max(scores) if scores else 0.0,
+            int((time.perf_counter() - t0) * 1000),
+        )
+        return scores

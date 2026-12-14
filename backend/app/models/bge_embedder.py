@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import time
 import zlib
 from dataclasses import dataclass
 from typing import Protocol
@@ -87,11 +88,17 @@ class BGEEmbedder:
         device, cuda_ok = resolve_device(self.settings.model_device)
         use_fp16 = bool(self.settings.model_use_fp16 and cuda_ok)
         self._device = f"{device} ({'fp16' if use_fp16 else 'fp32'})"
-        logger.info("Loading embedding model %s on %s ...", self.settings.embedding_model, self._device)
+        t0 = time.perf_counter()
+        logger.info("[Embedder] 开始加载本地向量模型 %s | device=%s ...", self.settings.embedding_model, self._device)
         self._model = BGEM3FlagModel(
             self.settings.embedding_model,
             use_fp16=use_fp16,
             device=device,
+        )
+        logger.info(
+            "[Embedder] 本地向量模型加载完成 | model=%s | elapsed=%dms",
+            self.settings.embedding_model,
+            int((time.perf_counter() - t0) * 1000),
         )
         return self._model
 
@@ -105,6 +112,8 @@ class BGEEmbedder:
         if not texts:
             return []
         model = self._load()
+        t0 = time.perf_counter()
+        logger.info("[Embedder] 开始编码文本 | count=%d | batch_size=%d", len(texts), batch_size)
         output = model.encode(
             texts,
             batch_size=batch_size,
@@ -112,6 +121,11 @@ class BGEEmbedder:
             return_dense=True,
             return_sparse=True,
             return_colbert_vecs=False,
+        )
+        logger.info(
+            "[Embedder] 向量编码完成 | count=%d | elapsed=%dms",
+            len(texts),
+            int((time.perf_counter() - t0) * 1000),
         )
         dense_vecs = output["dense_vecs"]
         lexical_weights = output["lexical_weights"]

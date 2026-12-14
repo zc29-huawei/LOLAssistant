@@ -88,10 +88,22 @@ class DocumentIndexer:
         raw_path.write_bytes(file_bytes)
 
         try:
+            logger.info("[Indexer] [1/5] 开始解析文件 | doc_id=%s | file=%s", doc_id, safe_name)
             parsed = parse_file(raw_path, safe_name)
+            logger.info(
+                "[Indexer] [2/5] 解析完成，开始清洗 | title=%s | parser=%s | raw_chars=%d",
+                parsed.title,
+                parsed.metadata.get("parser"),
+                len(parsed.raw_text),
+            )
             cleaned = clean_markdown(parsed.raw_text)
             cleaned_path.write_text(cleaned.cleaned_markdown, encoding="utf-8")
 
+            logger.info(
+                "[Indexer] [3/5] 清洗完成 (%d -> %d 字)，开始父子块切分",
+                cleaned.raw_char_count,
+                cleaned.cleaned_char_count,
+            )
             parent_drafts = split_parent_child(
                 markdown_text=cleaned.cleaned_markdown,
                 doc_title=parsed.title,
@@ -102,7 +114,13 @@ class DocumentIndexer:
             )
             if not parent_drafts:
                 raise ValueError("切分后未生成任何有效父子块，请检查文档内容。")
+            logger.info(
+                "[Indexer] [4/5] 切分完成 | parents=%d | children=%d | 开始写入 PG",
+                len(parent_drafts),
+                sum(len(p.children) for p in parent_drafts),
+            )
         except Exception:
+            logger.exception("[Indexer] 解析/清洗/切分阶段失败 | file=%s", safe_name)
             # Clean up archived files if parse/clean/chunk fails before DB write
             raw_path.unlink(missing_ok=True)
             cleaned_path.unlink(missing_ok=True)
@@ -181,6 +199,11 @@ class DocumentIndexer:
         # Vectorize & upsert to Qdrant with failure compensation
         try:
             texts_to_embed = [item["embedded_content"] for item in child_records_for_qdrant]
+            logger.info(
+                "[Indexer] [5/5] 开始向量化并写入 Qdrant | doc_id=%s | children=%d",
+                doc_id,
+                len(texts_to_embed),
+            )
             vectors = self.embedder.encode_texts(texts_to_embed)
 
             points_payload: list[dict[str, Any]] = []
@@ -200,6 +223,13 @@ class DocumentIndexer:
             doc.error_message = None
             db.commit()
             db.refresh(doc)
+            logger.info(
+                "[Indexer] 文档入库全部完成 | doc_id=%s | title=%s | parents=%d | children=%d",
+                doc.id,
+                parsed.title,
+                doc.parent_count,
+                doc.child_count,
+            )
             return doc
         except Exception as exc:
             logger.exception("Failed during vectorization/Qdrant upsert for doc_id=%s", doc_id)
