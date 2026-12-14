@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import {
   Activity,
   Database,
@@ -19,11 +19,16 @@ import {
   type TraceListItem,
 } from '../api/client'
 import { ChunkTreeModal } from '../components/ChunkTreeModal'
+import { MarkdownContent } from '../components/MarkdownContent'
 import { TracePanel, routeBadge } from '../components/TracePanel'
 
 type TabKey = 'extract' | 'upload' | 'docs' | 'traces'
 
-export function WorkbenchPage() {
+interface WorkbenchPageProps {
+  onKnowledgeChange?: () => void
+}
+
+export function WorkbenchPage({ onKnowledgeChange }: WorkbenchPageProps) {
   const [tab, setTab] = useState<TabKey>('extract')
 
   // Stage 1: URL extractor & archives
@@ -38,6 +43,7 @@ export function WorkbenchPage() {
   } | null>(null)
 
   // Stage 2: Local upload + chunk params
+  const fileInputRef = useRef<HTMLInputElement | null>(null)
   const [selectedFile, setSelectedFile] = useState<File | null>(null)
   const [parentSize, setParentSize] = useState(800)
   const [parentOverlap, setParentOverlap] = useState(100)
@@ -142,6 +148,7 @@ export function WorkbenchPage() {
         `《${doc.title}》入库完成：生成 ${doc.parent_count} 个父块（PG）与 ${doc.child_count} 个子块向量（Qdrant）`,
       )
       await refreshDocuments()
+      onKnowledgeChange?.()
       setTab('docs')
     } catch (err) {
       showNotice('err', err instanceof Error ? err.message : '入库失败')
@@ -169,7 +176,11 @@ export function WorkbenchPage() {
         `《${doc.title}》解析清洗并入库成功：${doc.parent_count} 父块 / ${doc.child_count} 子块`,
       )
       setSelectedFile(null)
+      if (fileInputRef.current) {
+        fileInputRef.current.value = ''
+      }
       await refreshDocuments()
+      onKnowledgeChange?.()
       setTab('docs')
     } catch (err) {
       showNotice('err', err instanceof Error ? err.message : '上传入库失败')
@@ -193,6 +204,7 @@ export function WorkbenchPage() {
       await api.deleteDocument(doc.id)
       showNotice('ok', `已级联清理文档《${doc.title}》（PG + Qdrant）`)
       await refreshDocuments()
+      onKnowledgeChange?.()
     } catch (err) {
       showNotice('err', err instanceof Error ? err.message : '删除文档失败')
     }
@@ -421,14 +433,29 @@ export function WorkbenchPage() {
               <div>
                 <label className="block text-xs font-medium text-slate-300">选择本地文档</label>
                 <input
+                  ref={fileInputRef}
                   type="file"
                   accept=".md,.txt,.pdf,.docx,.png,.jpg,.jpeg,.webp"
                   onChange={(e) => setSelectedFile(e.target.files?.[0] ?? null)}
                   className="mt-3 block w-full cursor-pointer text-xs text-slate-300 file:mr-3 file:rounded-lg file:border-0 file:bg-cyan-600 file:px-3.5 file:py-2 file:text-xs file:font-semibold file:text-white hover:file:bg-cyan-500"
                 />
                 {selectedFile && (
-                  <div className="mt-3 rounded-lg border border-slate-800 bg-slate-900 px-3 py-2 text-xs text-cyan-200">
-                    已选：{selectedFile.name} ({Math.round(selectedFile.size / 1024)} KB)
+                  <div className="mt-3 flex items-center justify-between gap-2 rounded-lg border border-slate-800 bg-slate-900 px-3 py-2 text-xs text-cyan-200">
+                    <span className="truncate">
+                      已选：{selectedFile.name} ({Math.round(selectedFile.size / 1024)} KB)
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSelectedFile(null)
+                        if (fileInputRef.current) {
+                          fileInputRef.current.value = ''
+                        }
+                      }}
+                      className="shrink-0 text-[11px] text-slate-400 hover:text-rose-300"
+                    >
+                      清除
+                    </button>
                   </div>
                 )}
               </div>
@@ -667,8 +694,8 @@ export function WorkbenchPage() {
               <div className="space-y-4">
                 <div className="rounded-2xl border border-slate-800 bg-slate-900/75 p-4 text-xs">
                   <div className="font-semibold text-amber-300">提问：{selectedTrace.user_query}</div>
-                  <div className="mt-2 max-h-44 overflow-y-auto whitespace-pre-wrap leading-relaxed text-slate-200">
-                    {selectedTrace.final_answer}
+                  <div className="mt-2 max-h-56 overflow-y-auto pr-1">
+                    <MarkdownContent content={selectedTrace.final_answer} className="text-xs" />
                   </div>
                 </div>
                 <TracePanel

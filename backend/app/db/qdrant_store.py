@@ -158,6 +158,15 @@ class QdrantStore:
         res = self.client.count(collection_name=self.collection_name, exact=True)
         return int(res.count)
 
+    def close(self) -> None:
+        if self._client is not None:
+            try:
+                self._client.close()
+            except Exception:
+                logger.debug("Ignored error while closing Qdrant client", exc_info=True)
+            finally:
+                self._client = None
+
     def health_check(self) -> dict[str, Any]:
         try:
             exists = self.client.collection_exists(self.collection_name)

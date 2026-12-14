@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import threading
 import time
 import zlib
 from dataclasses import dataclass
@@ -74,33 +75,39 @@ class BGEEmbedder:
         self.settings = settings or get_settings()
         self._model = None
         self._device: str | None = None
+        self._lock = threading.Lock()
 
     def _load(self):
         if self._model is not None:
             return self._model
-        try:
-            from FlagEmbedding import BGEM3FlagModel
-        except ImportError as exc:
-            raise RuntimeError(
-                "未安装 FlagEmbedding / PyTorch，请先运行 backend\\scripts\\install_gpu_models.ps1 安装本地 BGE 模型依赖。"
-            ) from exc
+        with self._lock:
+            if self._model is not None:
+                return self._model
+            try:
+                from FlagEmbedding import BGEM3FlagModel
+            except ImportError as exc:
+                raise RuntimeError(
+                    "未安装 FlagEmbedding / PyTorch，请先运行 backend\\scripts\\install_gpu_models.ps1 安装本地 BGE 模型依赖。"
+                ) from exc
 
-        device, cuda_ok = resolve_device(self.settings.model_device)
-        use_fp16 = bool(self.settings.model_use_fp16 and cuda_ok)
-        self._device = f"{device} ({'fp16' if use_fp16 else 'fp32'})"
-        t0 = time.perf_counter()
-        logger.info("[Embedder] 开始加载本地向量模型 %s | device=%s ...", self.settings.embedding_model, self._device)
-        self._model = BGEM3FlagModel(
-            self.settings.embedding_model,
-            use_fp16=use_fp16,
-            device=device,
-        )
-        logger.info(
-            "[Embedder] 本地向量模型加载完成 | model=%s | elapsed=%dms",
-            self.settings.embedding_model,
-            int((time.perf_counter() - t0) * 1000),
-        )
-        return self._model
+            device, cuda_ok = resolve_device(self.settings.model_device)
+            use_fp16 = bool(self.settings.model_use_fp16 and cuda_ok)
+            device_label = f"{device} ({'fp16' if use_fp16 else 'fp32'})"
+            t0 = time.perf_counter()
+            logger.info("[Embedder] 开始加载本地向量模型 %s | device=%s ...", self.settings.embedding_model, device_label)
+            model = BGEM3FlagModel(
+                self.settings.embedding_model,
+                use_fp16=use_fp16,
+                device=device,
+            )
+            self._device = device_label
+            self._model = model
+            logger.info(
+                "[Embedder] 本地向量模型加载完成 | model=%s | elapsed=%dms",
+                self.settings.embedding_model,
+                int((time.perf_counter() - t0) * 1000),
+            )
+            return self._model
 
     def device_info(self) -> str:
         if self._device:

@@ -9,6 +9,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy import text
+from sqlalchemy.engine import make_url
 
 from app.api.chat import router as chat_router
 from app.api.deps import AppServices, create_services
@@ -18,7 +19,7 @@ from app.api.traces import router as traces_router
 from app.config import Settings, get_settings
 from app.db.models import Base
 from app.db.qdrant_store import QdrantStore
-from app.db.session import configure_database, get_engine
+from app.db.session import build_engine_and_session_factory
 from app.logging_config import setup_logging
 from app.models.bge_embedder import BGEEmbedder, EmbedderProtocol
 from app.models.bge_reranker import BGEReranker, RerankerProtocol
@@ -26,6 +27,13 @@ from app.models.llm_client import LLMClient, LLMClientProtocol
 
 setup_logging()
 logger = logging.getLogger(__name__)
+
+
+def _mask_db_url(url: str) -> str:
+    try:
+        return make_url(url).render_as_string(hide_password=True)
+    except Exception:
+        return "<invalid-database-url>"
 
 
 def create_app(
@@ -39,7 +47,7 @@ def create_app(
     cfg = settings or get_settings()
     cfg.ensure_data_dirs()
 
-    session_factory = configure_database(cfg.database_url)
+    engine, session_factory = build_engine_and_session_factory(cfg.database_url)
     store = qdrant_store or QdrantStore(settings=cfg)
     emb = embedder or BGEEmbedder(settings=cfg)
     rr = reranker or BGEReranker(settings=cfg)
@@ -47,6 +55,7 @@ def create_app(
 
     services = create_services(
         settings=cfg,
+        engine=engine,
         session_factory=session_factory,
         qdrant_store=store,
         embedder=emb,
@@ -59,7 +68,7 @@ def create_app(
         logger.info("========== LOLassistent 后端启动中 ==========")
         logger.info(
             "配置概览 | DB=%s | Qdrant=%s(%s) | Device=%s | LLM=%s(已配置=%s)",
-            cfg.database_url.split("@")[-1],
+            _mask_db_url(cfg.database_url),
             cfg.qdrant_mode,
             cfg.qdrant_collection,
             emb.device_info(),
@@ -67,7 +76,7 @@ def create_app(
             llm.is_configured(),
         )
         try:
-            Base.metadata.create_all(bind=get_engine())
+            Base.metadata.create_all(bind=engine)
             logger.info("[Startup] 数据库表初始化完成")
         except Exception:
             logger.exception("[Startup] 数据库初始化失败（请检查 PostgreSQL 服务是否启动）")
@@ -76,8 +85,12 @@ def create_app(
             logger.info("[Startup] Qdrant Collection '%s' 就绪", cfg.qdrant_collection)
         except Exception:
             logger.exception("[Startup] Qdrant Collection 初始化失败（请检查 Qdrant 服务是否启动）")
-        yield
-        logger.info("========== LOLassistent 后端已停止 ==========")
+        try:
+            yield
+        finally:
+            store.close()
+            engine.dispose()
+            logger.info("========== LOLassistent 后端已停止 ==========")
 
     app = FastAPI(
         title="LOLassistent — 海克斯大乱斗 RAG 决策助手",
@@ -89,7 +102,7 @@ def create_app(
     app.add_middleware(
         CORSMiddleware,
         allow_origins=["*"],
-        allow_credentials=True,
+        allow_credentials=False,
         allow_methods=["*"],
         allow_headers=["*"],
     )
@@ -161,7 +174,7 @@ def create_app(
             "status": "ok" if (db_ok and qdrant_status.get("ok")) else "degraded",
             "database": {
                 "ok": db_ok,
-                "dialect": svc.session_factory.kw["bind"].dialect.name,
+                "dialect": svc.engine.dialect.name,
                 "error": db_error,
             },
             "qdrant": qdrant_status,
@@ -189,4 +202,13 @@ def create_app(
     return app
 
 
-app = create_app()
+_default_app: FastAPI | None = None
+
+
+def __getattr__(name: str):
+    global _default_app
+    if name == "app":
+        if _default_app is None:
+            _default_app = create_app()
+        return _default_app
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

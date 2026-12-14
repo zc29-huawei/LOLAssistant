@@ -26,7 +26,11 @@ def extract_url(payload: ExtractUrlRequest, request: Request):
     services: AppServices = request.app.state.services
     logger.info("[Extractor] 开始提取网页 URL: %s", payload.url)
     try:
-        info = extract_url_to_markdown(payload.url, services.settings.extracted_urls_dir)
+        info = extract_url_to_markdown(
+            payload.url,
+            services.settings.extracted_urls_dir,
+            max_bytes=services.settings.max_webpage_size_bytes,
+        )
     except ValueError as exc:
         logger.warning("[Extractor] URL 提取校验/正文失败 (%s): %s", payload.url, exc)
         raise HTTPException(status_code=400, detail=str(exc)) from exc

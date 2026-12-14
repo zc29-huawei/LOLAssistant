@@ -3,22 +3,33 @@ from __future__ import annotations
 import hashlib
 import math
 import re
+import socket
+import sys
+import threading
+import time
+import types
+import warnings
 from pathlib import Path
 
 import docx
+import httpx
+import pymupdf
 import pytest
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.testclient import TestClient
 from sqlalchemy import func, select
 
+import app.main as main_module
 from app.config import Settings
 from app.db.models import Base, ChildChunk, Document, ParentChunk, QueryTrace
 from app.db.qdrant_store import QdrantStore
-from app.db.session import get_engine
 from app.ingestion.chunker import split_parent_child
 from app.ingestion.cleaner import clean_markdown
 from app.ingestion.parsers import parse_file
-from app.main import create_app
-from app.models.bge_embedder import EncodedVector
+from app.ingestion.url_extractor import extract_url_to_markdown
+from app.main import _mask_db_url, create_app
+from app.models.bge_embedder import BGEEmbedder, EncodedVector
+from app.models.bge_reranker import BGEReranker
 
 
 def _char_ngrams(text: str) -> list[str]:
@@ -115,7 +126,7 @@ def test_app(tmp_path: Path):
         qdrant_mode="memory",
         qdrant_collection="hextech_children_test",
         embedding_dim=1024,
-        rerank_score_threshold=0.25,
+        rerank_score_threshold=0.35,
     )
     store = QdrantStore(settings=settings)
     app = create_app(
@@ -125,7 +136,7 @@ def test_app(tmp_path: Path):
         reranker=LexicalOverlapReranker(),
         llm_client=FakeLLMClient(),
     )
-    Base.metadata.create_all(bind=get_engine())
+    Base.metadata.create_all(bind=app.state.services.engine)
     store.ensure_collection()
     return app
 
@@ -259,3 +270,346 @@ def test_end_to_end_ingest_hybrid_search_rag_and_cascade_delete(test_app):
             assert db.scalar(select(func.count(ParentChunk.id)).where(ParentChunk.doc_id == target_doc_id)) == 0
             assert db.scalar(select(func.count(ChildChunk.id)).where(ChildChunk.doc_id == target_doc_id)) == 0
             assert db.scalar(select(func.count(QueryTrace.id))) == 2
+
+
+def test_import_isolation_db_url_masking_and_cors(test_app):
+    # Importing create_app must not eagerly instantiate module-level app
+    assert main_module._default_app is None
+
+    masked = _mask_db_url("postgresql+psycopg://hextech:p@ss!word@localhost:5432/hextech_rag")
+    assert "p@ss!word" not in masked
+    assert "localhost:5432/hextech_rag" in masked
+    assert _mask_db_url("://not-a-valid-url") == "<invalid-database-url>"
+
+    cors_middlewares = [m for m in test_app.user_middleware if m.cls is CORSMiddleware]
+    assert len(cors_middlewares) == 1
+    assert cors_middlewares[0].kwargs.get("allow_credentials") is False
+
+
+def test_chunker_code_fence_empty_headings_and_same_chapter_merge():
+    md = """# 法师海克斯攻略总览
+
+## 拉克丝（光辉女郎）
+
+拉克丝适合高爆发与远程消耗。
+
+### 海克斯优先级
+1. 珠光护手：非持续技能暴击。
+2. 尤里卡：法强转技能急速。
+
+### 代码示例
+```python
+# 这是代码里的注释，不能被当作 Markdown 一级标题
+damage = ap * 1.4
+```
+这段说明仍然属于拉克丝章节。
+
+## 瑞兹（符文法师）
+
+瑞兹拿到由心及物可以双属性互转，蓝量与血量同步暴涨。
+"""
+    parents = split_parent_child(
+        md,
+        doc_title="法师海克斯攻略总览",
+        parent_size=700,
+        parent_overlap=80,
+        child_size=180,
+        child_overlap=20,
+    )
+    # No heading-only fragment chunks (e.g. standalone "# 法师海克斯攻略总览")
+    assert all(p.content.strip() != "# 法师海克斯攻略总览" for p in parents)
+    # Code comment must never pollute section_path
+    assert all("这是代码里的注释" not in p.section_path for p in parents)
+    # Lux subsections fit in 700 chars and merge under Lux, while Ryze stays a distinct parent
+    lux_parents = [p for p in parents if "拉克丝" in p.section_path]
+    ryze_parents = [p for p in parents if "瑞兹" in p.section_path]
+    assert len(lux_parents) == 1
+    assert len(ryze_parents) == 1
+    assert "瑞兹" not in lux_parents[0].content
+    assert "这段说明仍然属于拉克丝章节" in lux_parents[0].content
+
+
+def test_pdf_table_deduplication_and_no_fitz_warning(tmp_path: Path):
+    pdf_path = tmp_path / "hextech_table.pdf"
+    doc = pymupdf.open()
+    page = doc.new_page()
+    page.insert_text((50, 50), "Intro paragraph before table.")
+    cells = [
+        (pymupdf.Rect(50, 80, 180, 110), "Augment"),
+        (pymupdf.Rect(180, 80, 310, 110), "Tier"),
+        (pymupdf.Rect(50, 110, 180, 140), "JeweledGauntlet"),
+        (pymupdf.Rect(180, 110, 310, 140), "SPlusTier"),
+    ]
+    for rect, label in cells:
+        page.draw_rect(rect)
+        page.insert_textbox(rect, label)
+    page.insert_text((50, 180), "Outro paragraph after table.")
+    doc.save(str(pdf_path))
+    doc.close()
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        parsed = parse_file(pdf_path, "hextech_table.pdf")
+
+    fitz_warnings = [w for w in caught if "fitz" in str(w.message).lower()]
+    assert not fitz_warnings
+    assert "Intro paragraph before table." in parsed.raw_text
+    assert "Outro paragraph after table." in parsed.raw_text
+    assert "|Augment|Tier|" in parsed.raw_text or "| Augment | Tier |" in parsed.raw_text
+    # Table cell text must appear exactly once (not duplicated from raw blocks)
+    assert parsed.raw_text.count("JeweledGauntlet") == 1
+    assert parsed.raw_text.count("SPlusTier") == 1
+
+
+def test_failed_ingest_recovery_status_filter_and_upload_limit(tmp_path: Path):
+    class FlakyEmbedder(DeterministicEmbedder):
+        def __init__(self):
+            super().__init__(dim=1024)
+            self.should_fail = True
+
+        def encode_texts(self, texts: list[str]) -> list[EncodedVector]:
+            if self.should_fail:
+                raise RuntimeError("Simulated embedder failure")
+            return super().encode_texts(texts)
+
+    project_root = tmp_path / "proj"
+    db_path = tmp_path / "fail_recovery.db"
+    settings = Settings(
+        project_root=project_root,
+        database_url=f"sqlite:///{db_path.as_posix()}",
+        qdrant_mode="memory",
+        qdrant_collection="hextech_fail_test",
+        embedding_dim=1024,
+        rerank_score_threshold=0.2,
+        max_upload_size_bytes=2048,
+    )
+    embedder = FlakyEmbedder()
+    store = QdrantStore(settings=settings)
+    app = create_app(
+        settings=settings,
+        qdrant_store=store,
+        embedder=embedder,
+        reranker=LexicalOverlapReranker(),
+        llm_client=FakeLLMClient(),
+    )
+
+    sample_md = "# 盖伦海克斯测试\n\n## 核心强化\n\n一板一眼配合E技能暴击输出极高。".encode("utf-8")
+
+    with TestClient(app) as client:
+        # Oversized upload must be rejected with HTTP 413
+        oversized = client.post(
+            "/api/documents/upload",
+            files={"file": ("huge.md", b"a" * 3000, "text/markdown")},
+        )
+        assert oversized.status_code == 413
+
+        # 1st upload fails during vectorization -> records status="failed" with 0 orphan chunks
+        r1 = client.post(
+            "/api/documents/upload",
+            files={"file": ("garen.md", sample_md, "text/markdown")},
+        )
+        assert r1.status_code == 500
+        with app.state.services.session_factory() as db:
+            docs = db.scalars(select(Document)).all()
+            assert len(docs) == 1
+            assert docs[0].status == "failed"
+            assert docs[0].parent_count == 0
+            assert docs[0].child_count == 0
+            assert db.scalar(select(func.count(ParentChunk.id))) == 0
+            assert db.scalar(select(func.count(ChildChunk.id))) == 0
+
+        # 2nd upload of exact same file WITHOUT force_overwrite succeeds after env is fixed
+        embedder.should_fail = False
+        r2 = client.post(
+            "/api/documents/upload",
+            files={"file": ("garen.md", sample_md, "text/markdown")},
+            data={"force_overwrite": "false"},
+        )
+        assert r2.status_code == 200, r2.text
+        doc_id = r2.json()["id"]
+        assert r2.json()["status"] == "ready"
+
+        # Mark doc as failed in DB while vectors still exist in Qdrant -> retrieval must filter it out
+        with app.state.services.session_factory() as db:
+            d = db.get(Document, doc_id)
+            assert d is not None
+            d.status = "failed"
+            db.commit()
+
+        ask_res = client.post("/api/chat/ask", json={"query": "盖伦一板一眼怎么玩"})
+        assert ask_res.status_code == 200
+        assert ask_res.json()["route_decision"] == "fallback_no_evidence"
+        assert ask_res.json()["trace"]["retrieved_children"] == []
+        assert ask_res.json()["trace"]["recalled_parents"] == []
+
+
+def test_ssrf_blocking_and_webpage_size_limit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    out_dir = tmp_path / "extracted"
+
+    for bad_url in (
+        "http://127.0.0.1:6333/collections",
+        "http://localhost:8000/api/health",
+        "http://169.254.169.254/latest/meta-data/",
+        "http://192.168.1.1/admin",
+        "http://[::1]:8000/",
+        "http://user:pass@example.com/guide",
+    ):
+        with pytest.raises(ValueError, match="安全拦截"):
+            extract_url_to_markdown(bad_url, out_dir)
+
+    # Simulate public DNS resolution for example.com so offline tests validate redirect & size cap
+    def fake_getaddrinfo(host, port, *args, **kwargs):
+        if host == "example.com":
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))]
+        raise socket.gaierror(f"unmocked host: {host}")
+
+    monkeypatch.setattr(socket, "getaddrinfo", fake_getaddrinfo)
+
+    # Redirect to loopback must be blocked on the redirect hop
+    redirect_transport = httpx.MockTransport(
+        lambda req: httpx.Response(302, headers={"Location": "http://127.0.0.1:6333/secret"})
+    )
+    with pytest.raises(ValueError, match="安全拦截"):
+        extract_url_to_markdown("https://example.com/start", out_dir, transport=redirect_transport)
+
+    # Oversized webpage response must be rejected during streaming
+    big_html = "<html><body>" + ("海克斯大乱斗" * 500) + "</body></html>"
+    oversize_transport = httpx.MockTransport(
+        lambda req: httpx.Response(200, headers={"Content-Type": "text/html"}, text=big_html)
+    )
+    with pytest.raises(ValueError, match="体积超过上限"):
+        extract_url_to_markdown(
+            "https://example.com/huge",
+            out_dir,
+            max_bytes=512,
+            transport=oversize_transport,
+        )
+
+
+def test_langgraph_duplicate_retry_short_circuit_and_rerank_cache(tmp_path: Path):
+    class CountingEmbedder(DeterministicEmbedder):
+        def __init__(self):
+            super().__init__(dim=1024)
+            self.query_calls = 0
+            self.counting = False
+
+        def encode_texts(self, texts: list[str]) -> list[EncodedVector]:
+            if self.counting:
+                self.query_calls += 1
+            return super().encode_texts(texts)
+
+    class CountingReranker(LexicalOverlapReranker):
+        def __init__(self):
+            self.scored_passages_log: list[list[str]] = []
+
+        def rerank(self, query: str, passages: list[str]) -> list[float]:
+            self.scored_passages_log.append(list(passages))
+            # Force low score so retry triggers
+            return [0.05 for _ in passages]
+
+    class BroadeningLLM(FakeLLMClient):
+        def __init__(self, broaden: bool):
+            self.broaden = broaden
+
+        def chat(self, system_prompt: str, user_prompt: str, temperature: float = 0.2) -> str:
+            if "放宽" in system_prompt and self.broaden:
+                return "瑞兹 由心及物 盖伦 一板一眼"
+            return super().chat(system_prompt, user_prompt, temperature)
+
+    def make_env(broaden: bool):
+        sub = tmp_path / ("broaden" if broaden else "dup")
+        settings = Settings(
+            project_root=sub,
+            database_url=f"sqlite:///{(sub / 'rag.db').as_posix()}",
+            qdrant_mode="memory",
+            qdrant_collection=f"col_{'b' if broaden else 'd'}",
+            embedding_dim=1024,
+            rerank_score_threshold=0.5,
+        )
+        emb = CountingEmbedder()
+        rr = CountingReranker()
+        app = create_app(
+            settings=settings,
+            qdrant_store=QdrantStore(settings=settings),
+            embedder=emb,
+            reranker=rr,
+            llm_client=BroadeningLLM(broaden=broaden),
+        )
+        return app, emb, rr
+
+    doc_a = "# 盖伦攻略\n\n## 盖伦\n\n一板一眼让盖伦E技能转圈暴击。".encode("utf-8")
+    doc_b = "# 瑞兹攻略\n\n## 瑞兹\n\n由心及物让瑞兹蓝量转血量。".encode("utf-8")
+
+    # Case 1: Retry produces identical query -> short-circuits straight to fallback without 2nd retrieve/rerank
+    app_dup, emb_dup, rr_dup = make_env(broaden=False)
+    with TestClient(app_dup) as client:
+        assert client.post("/api/documents/upload", files={"file": ("a.md", doc_a, "text/markdown")}).status_code == 200
+        emb_dup.counting = True
+        res = client.post("/api/chat/ask", json={"query": "完全无关的量子力学问题"})
+        assert res.status_code == 200
+        body = res.json()
+        assert body["route_decision"] == "fallback_no_evidence"
+        assert len(body["trace"]["rewritten_queries"]) == 2
+        assert body["trace"]["rewritten_queries"][1]["skipped_duplicate"] is True
+        assert emb_dup.query_calls == 1
+        assert len(rr_dup.scored_passages_log) == 1
+
+    # Case 2: Retry produces a new query -> cached parent_ids are NOT re-sent to reranker
+    app_br, emb_br, rr_br = make_env(broaden=True)
+    with TestClient(app_br) as client:
+        assert client.post("/api/documents/upload", files={"file": ("a.md", doc_a, "text/markdown")}).status_code == 200
+        assert client.post("/api/documents/upload", files={"file": ("b.md", doc_b, "text/markdown")}).status_code == 200
+        emb_br.counting = True
+        res = client.post("/api/chat/ask", json={"query": "盖伦"})
+        assert res.status_code == 200
+        body = res.json()
+        assert body["route_decision"] == "fallback_no_evidence"
+        assert emb_br.query_calls == 2
+        # Every parent was already recalled in round 1 (only 2 total parents, top_k=20),
+        # so round 2 must hit the rerank score cache completely and skip a 2nd reranker call!
+        assert len(rr_br.scored_passages_log) == 1
+
+
+def test_lazy_model_loaders_are_thread_safe(monkeypatch: pytest.MonkeyPatch):
+    emb_init_count = 0
+    rr_init_count = 0
+
+    class DummyBGEM3:
+        def __init__(self, *args, **kwargs):
+            nonlocal emb_init_count
+            time.sleep(0.05)
+            emb_init_count += 1
+
+    class DummyReranker:
+        def __init__(self, *args, **kwargs):
+            nonlocal rr_init_count
+            time.sleep(0.05)
+            rr_init_count += 1
+
+    fake_pkg = types.ModuleType("FlagEmbedding")
+    fake_pkg.BGEM3FlagModel = DummyBGEM3
+    fake_pkg.FlagReranker = DummyReranker
+    monkeypatch.setitem(sys.modules, "FlagEmbedding", fake_pkg)
+
+    embedder = BGEEmbedder(settings=Settings(model_device="cpu", model_use_fp16=False))
+    reranker = BGEReranker(settings=Settings(model_device="cpu", model_use_fp16=False))
+
+    barrier = threading.Barrier(6)
+    emb_results: list[object] = []
+    rr_results: list[object] = []
+
+    def worker():
+        barrier.wait()
+        emb_results.append(embedder._load())
+        rr_results.append(reranker._load())
+
+    threads = [threading.Thread(target=worker) for _ in range(6)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert emb_init_count == 1
+    assert rr_init_count == 1
+    assert len({id(obj) for obj in emb_results}) == 1
+    assert len({id(obj) for obj in rr_results}) == 1

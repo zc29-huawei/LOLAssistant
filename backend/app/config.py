@@ -49,6 +49,10 @@ class Settings(BaseSettings):
     rerank_parent_top_k: int = 4
     rerank_score_threshold: float = 0.35
 
+    # Safety & size limits
+    max_upload_size_bytes: int = 30 * 1024 * 1024
+    max_webpage_size_bytes: int = 10 * 1024 * 1024
+
     @property
     def data_dir(self) -> Path:
         return self.project_root / "data"

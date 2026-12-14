@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
 from app.config import Settings, get_settings
@@ -71,11 +71,17 @@ class DocumentIndexer:
         file_hash = hashlib.sha256(file_bytes).hexdigest()
         existing = db.scalar(select(Document).where(Document.file_hash == file_hash))
         if existing is not None:
-            if not force_overwrite:
+            if existing.status == "ready" and not force_overwrite:
                 raise DuplicateDocumentError(
                     f"相同内容文档已入库（{existing.filename}），如需按新参数重新切分请勾选“强制覆盖重入库”。",
                     existing_doc_id=existing.id,
                 )
+            logger.info(
+                "[Indexer] 自动清理同哈希旧文档记录 | old_doc_id=%s | old_status=%s | force_overwrite=%s",
+                existing.id,
+                existing.status,
+                force_overwrite,
+            )
             self.delete_document(db, existing.id)
 
         self.settings.ensure_data_dirs()
@@ -237,9 +243,15 @@ class DocumentIndexer:
                 self.qdrant_store.delete_by_doc_id(doc_id)
             except Exception:
                 logger.exception("Compensation Qdrant delete failed for doc_id=%s", doc_id)
+            db.execute(delete(ChildChunk).where(ChildChunk.doc_id == doc_id))
+            db.execute(delete(ParentChunk).where(ParentChunk.doc_id == doc_id))
             doc.status = "failed"
+            doc.parent_count = 0
+            doc.child_count = 0
             doc.error_message = str(exc)
             db.commit()
+            raw_path.unlink(missing_ok=True)
+            cleaned_path.unlink(missing_ok=True)
             raise
 
     def delete_document(self, db: Session, doc_id: str) -> bool:

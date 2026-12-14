@@ -30,6 +30,14 @@ def create_db_engine(database_url: str) -> Engine:
     return engine
 
 
+def build_engine_and_session_factory(
+    database_url: str,
+) -> tuple[Engine, sessionmaker[Session]]:
+    engine = create_db_engine(database_url)
+    factory = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+    return engine, factory
+
+
 _engine: Engine | None = None
 _session_factory: sessionmaker[Session] | None = None
 
@@ -37,8 +45,9 @@ _session_factory: sessionmaker[Session] | None = None
 def configure_database(database_url: str | None = None) -> sessionmaker[Session]:
     global _engine, _session_factory
     url = database_url or get_settings().database_url
-    _engine = create_db_engine(url)
-    _session_factory = sessionmaker(autocommit=False, autoflush=False, bind=_engine)
+    if _engine is not None:
+        _engine.dispose()
+    _engine, _session_factory = build_engine_and_session_factory(url)
     return _session_factory
 
 

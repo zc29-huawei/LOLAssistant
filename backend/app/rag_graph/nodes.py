@@ -24,6 +24,10 @@ from app.rag_graph.state import RAGGraphState
 logger = logging.getLogger(__name__)
 
 
+def _norm_query(text: str) -> str:
+    return " ".join((text or "").split()).lower()
+
+
 def _apply_alias_expansion(query: str) -> tuple[str, list[str]]:
     expanded_terms: list[str] = []
     for alias, canonical in LOL_ALIAS_MAP.items():
@@ -117,28 +121,34 @@ class RAGGraphNodes:
             top_k=self.settings.retrieve_child_top_k,
         )
 
-        # Hydrate child raw/embedded snippets from PG for full trace observability
+        # Hydrate child raw/embedded snippets from PG (ready documents only)
         child_ids = [h["child_id"] for h in hits]
         child_map: dict[str, ChildChunk] = {}
         if child_ids:
             with self.session_factory() as db:
-                rows = db.scalars(select(ChildChunk).where(ChildChunk.id.in_(child_ids))).all()
+                rows = db.scalars(
+                    select(ChildChunk)
+                    .join(Document, ChildChunk.doc_id == Document.id)
+                    .where(ChildChunk.id.in_(child_ids), Document.status == "ready")
+                ).all()
                 child_map = {row.id: row for row in rows}
 
         enriched_hits: list[dict[str, Any]] = []
-        for rank, h in enumerate(hits, start=1):
+        for h in hits:
             c_row = child_map.get(h["child_id"])
+            if c_row is None:
+                continue
             enriched_hits.append(
                 {
-                    "rank": rank,
+                    "rank": len(enriched_hits) + 1,
                     "child_id": h["child_id"],
                     "parent_id": h["parent_id"],
                     "doc_id": h["doc_id"],
                     "doc_title": h["doc_title"],
                     "section_path": h["section_path"],
                     "rrf_score": h["rrf_score"],
-                    "raw_content": c_row.raw_content if c_row else "",
-                    "embedded_content": c_row.embedded_content if c_row else "",
+                    "raw_content": c_row.raw_content,
+                    "embedded_content": c_row.embedded_content,
                 }
             )
 
@@ -190,11 +200,11 @@ class RAGGraphNodes:
                 rows = db.execute(
                     select(ParentChunk, Document)
                     .join(Document, ParentChunk.doc_id == Document.id)
-                    .where(ParentChunk.id.in_(parent_order))
+                    .where(ParentChunk.id.in_(parent_order), Document.status == "ready")
                 ).all()
                 row_map = {p.id: (p, d) for p, d in rows}
 
-            for pre_rank, pid in enumerate(parent_order, start=1):
+            for pid in parent_order:
                 if pid not in row_map:
                     continue
                 parent_row, doc_row = row_map[pid]
@@ -210,7 +220,7 @@ class RAGGraphNodes:
                         "section_path": parent_row.section_path,
                         "content": parent_row.content,
                         "char_count": parent_row.char_count,
-                        "pre_rerank_rank": pre_rank,
+                        "pre_rerank_rank": len(recalled_parents) + 1,
                         "hit_children_count": len(hits_for_parent),
                         "best_child_rrf_score": max(c["rrf_score"] for c in hits_for_parent),
                         "hit_children": hits_for_parent,
@@ -243,12 +253,19 @@ class RAGGraphNodes:
         threshold = self.settings.rerank_score_threshold
         top_k = self.settings.rerank_parent_top_k
 
+        score_cache: dict[str, float] = dict(state.get("rerank_score_cache") or {})
         reranked: list[dict[str, Any]] = []
+        cache_hits = 0
         if recalled_parents:
-            passages = [p["content"] for p in recalled_parents]
-            scores = self.reranker.rerank(user_query, passages)
+            uncached_parents = [p for p in recalled_parents if p["parent_id"] not in score_cache]
+            cache_hits = len(recalled_parents) - len(uncached_parents)
+            if uncached_parents:
+                passages = [p["content"] for p in uncached_parents]
+                new_scores = self.reranker.rerank(user_query, passages)
+                for parent, score in zip(uncached_parents, new_scores):
+                    score_cache[parent["parent_id"]] = float(score)
 
-            scored_pairs = list(zip(recalled_parents, scores))
+            scored_pairs = [(p, score_cache[p["parent_id"]]) for p in recalled_parents]
             scored_pairs.sort(key=lambda pair: pair[1], reverse=True)
 
             for post_rank, (parent, score) in enumerate(scored_pairs, start=1):
@@ -264,9 +281,10 @@ class RAGGraphNodes:
         elapsed_ms = int((time.perf_counter() - t0) * 1000)
         top_score = reranked[0]["rerank_score"] if reranked else 0.0
         logger.info(
-            "[RAG][rerank_parents] 完成 (%dms) | 候选父块=%d | 达标入选=%d | Top1=%.4f (阈值=%.2f)",
+            "[RAG][rerank_parents] 完成 (%dms) | 候选父块=%d (缓存命中=%d) | 达标入选=%d | Top1=%.4f (阈值=%.2f)",
             elapsed_ms,
             len(reranked),
+            cache_hits,
             len(selected),
             top_score,
             threshold,
@@ -280,6 +298,7 @@ class RAGGraphNodes:
         timings[key] = elapsed_ms
 
         return {
+            "rerank_score_cache": score_cache,
             "reranked_parents": reranked,
             "selected_parents": selected,
             "node_timings_ms": timings,
@@ -318,6 +337,12 @@ class RAGGraphNodes:
                 logger.warning("LLM retry rewrite failed: %s", exc)
 
         history = list(state.get("rewritten_queries") or [])
+        tried = {_norm_query(prev_query)}
+        for item in history:
+            if item.get("rewritten"):
+                tried.add(_norm_query(str(item["rewritten"])))
+
+        unchanged = (not broadened.strip()) or (_norm_query(broadened) in tried)
         history.append(
             {
                 "attempt": retry_count + 1,
@@ -325,6 +350,7 @@ class RAGGraphNodes:
                 "method": method,
                 "original": prev_query,
                 "rewritten": broadened,
+                "skipped_duplicate": unchanged,
             }
         )
 
@@ -335,9 +361,18 @@ class RAGGraphNodes:
         return {
             "search_query": broadened,
             "retry_count": retry_count,
+            "retry_query_unchanged": unchanged,
             "rewritten_queries": history,
             "node_timings_ms": timings,
         }
+
+    def route_after_rewrite(self, state: RAGGraphState) -> str:
+        if state.get("retry_query_unchanged"):
+            logger.warning(
+                "[RAG][router] 改写后检索词未变化，跳过重复检索与重排 -> generate_fallback"
+            )
+            return "generate_fallback"
+        return "retrieve_children"
 
     def generate_advice(self, state: RAGGraphState) -> dict[str, Any]:
         t0 = time.perf_counter()

@@ -53,7 +53,14 @@ def build_rag_graph(
             "generate_fallback": "generate_fallback",
         },
     )
-    builder.add_edge("rewrite_query", "retrieve_children")
+    builder.add_conditional_edges(
+        "rewrite_query",
+        nodes.route_after_rewrite,
+        {
+            "retrieve_children": "retrieve_children",
+            "generate_fallback": "generate_fallback",
+        },
+    )
     builder.add_edge("generate_advice", "persist_trace")
     builder.add_edge("generate_fallback", "persist_trace")
     builder.add_edge("persist_trace", END)

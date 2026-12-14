@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import { BookOpen, Loader2, Send, Sparkles } from 'lucide-react'
 import { api, type AskResponse } from '../api/client'
+import { MarkdownContent } from '../components/MarkdownContent'
 import { TracePanel, routeBadge } from '../components/TracePanel'
 
 const SAMPLE_QUESTIONS = [
@@ -107,9 +108,7 @@ export function AdvisorPage() {
               </div>
             </div>
 
-            <div className="whitespace-pre-wrap text-sm leading-7 text-slate-200">
-              {result.final_answer}
-            </div>
+            <MarkdownContent content={result.final_answer} />
 
             {result.citations.length > 0 && (
               <div className="space-y-2 border-t border-slate-800 pt-4">

@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 import { Cpu, Database, MessageSquare, ShieldCheck, Wrench } from 'lucide-react'
 import { api, type HealthStatus } from './api/client'
 import { AdvisorPage } from './pages/AdvisorPage'
@@ -8,12 +8,16 @@ export default function App() {
   const [view, setView] = useState<'advisor' | 'workbench'>('advisor')
   const [health, setHealth] = useState<HealthStatus | null>(null)
 
-  useEffect(() => {
+  const refreshHealth = useCallback(() => {
     api
       .getHealth()
       .then(setHealth)
       .catch(() => setHealth(null))
   }, [])
+
+  useEffect(() => {
+    refreshHealth()
+  }, [view, refreshHealth])
 
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100">
@@ -86,7 +90,11 @@ export default function App() {
       </header>
 
       <main className="mx-auto max-w-7xl px-4 py-6 sm:px-6">
-        {view === 'advisor' ? <AdvisorPage /> : <WorkbenchPage />}
+        {view === 'advisor' ? (
+          <AdvisorPage />
+        ) : (
+          <WorkbenchPage onKnowledgeChange={refreshHealth} />
+        )}
       </main>
     </div>
   )

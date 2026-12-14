@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import threading
 import time
 from typing import Protocol
 
@@ -20,32 +21,37 @@ class BGEReranker:
     def __init__(self, settings: Settings | None = None):
         self.settings = settings or get_settings()
         self._model = None
+        self._lock = threading.Lock()
 
     def _load(self):
         if self._model is not None:
             return self._model
-        try:
-            from FlagEmbedding import FlagReranker
-        except ImportError as exc:
-            raise RuntimeError(
-                "未安装 FlagEmbedding / PyTorch，请先运行 backend\\scripts\\install_gpu_models.ps1 安装本地 Reranker 依赖。"
-            ) from exc
+        with self._lock:
+            if self._model is not None:
+                return self._model
+            try:
+                from FlagEmbedding import FlagReranker
+            except ImportError as exc:
+                raise RuntimeError(
+                    "未安装 FlagEmbedding / PyTorch，请先运行 backend\\scripts\\install_gpu_models.ps1 安装本地 Reranker 依赖。"
+                ) from exc
 
-        device, cuda_ok = resolve_device(self.settings.model_device)
-        use_fp16 = bool(self.settings.model_use_fp16 and cuda_ok)
-        t0 = time.perf_counter()
-        logger.info("[Reranker] 开始加载本地重排模型 %s | device=%s ...", self.settings.reranker_model, device)
-        self._model = FlagReranker(
-            self.settings.reranker_model,
-            use_fp16=use_fp16,
-            device=device,
-        )
-        logger.info(
-            "[Reranker] 本地重排模型加载完成 | model=%s | elapsed=%dms",
-            self.settings.reranker_model,
-            int((time.perf_counter() - t0) * 1000),
-        )
-        return self._model
+            device, cuda_ok = resolve_device(self.settings.model_device)
+            use_fp16 = bool(self.settings.model_use_fp16 and cuda_ok)
+            t0 = time.perf_counter()
+            logger.info("[Reranker] 开始加载本地重排模型 %s | device=%s ...", self.settings.reranker_model, device)
+            model = FlagReranker(
+                self.settings.reranker_model,
+                use_fp16=use_fp16,
+                device=device,
+            )
+            self._model = model
+            logger.info(
+                "[Reranker] 本地重排模型加载完成 | model=%s | elapsed=%dms",
+                self.settings.reranker_model,
+                int((time.perf_counter() - t0) * 1000),
+            )
+            return self._model
 
     def rerank(self, query: str, passages: list[str]) -> list[float]:
         if not passages:

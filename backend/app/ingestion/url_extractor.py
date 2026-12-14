@@ -1,15 +1,27 @@
 from __future__ import annotations
 
+import ipaddress
 import re
+import socket
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
+import chardet
 import httpx
 import trafilatura
 import yaml
+
+_ALLOWED_CONTENT_TYPES = (
+    "text/html",
+    "application/xhtml+xml",
+    "text/plain",
+    "application/xml",
+    "text/xml",
+)
+_LOCAL_HOST_SUFFIXES = (".localhost", ".local", ".internal")
 
 
 @dataclass
@@ -44,11 +56,76 @@ def _parse_frontmatter(content: str) -> tuple[dict[str, Any], str]:
     return meta, match.group(2)
 
 
-def _fetch_html(url: str) -> str:
-    downloaded = trafilatura.fetch_url(url)
-    if downloaded:
-        return downloaded
+def _ensure_public_ip(ip_str: str) -> None:
+    ip = ipaddress.ip_address(ip_str)
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    if (
+        (not ip.is_global)
+        or ip.is_private
+        or ip.is_loopback
+        or ip.is_link_local
+        or ip.is_multicast
+        or ip.is_reserved
+        or ip.is_unspecified
+    ):
+        raise ValueError("安全拦截：禁止抓取本机回环、局域网或受保护内网地址。")
 
+
+def _validate_public_http_url(url: str) -> None:
+    parsed = urlparse(url.strip())
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        raise ValueError("请输入合法的 http:// 或 https:// 网页链接。")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("安全拦截：URL 中不允许包含凭据信息。")
+
+    hostname = parsed.hostname.strip().rstrip(".").lower()
+    if hostname == "localhost" or any(hostname.endswith(sfx) for sfx in _LOCAL_HOST_SUFFIXES):
+        raise ValueError("安全拦截：禁止抓取本机回环、局域网或受保护内网地址。")
+
+    try:
+        ipaddress.ip_address(hostname)
+    except ValueError:
+        pass
+    else:
+        _ensure_public_ip(hostname)
+        return
+
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    try:
+        addr_infos = socket.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
+    except socket.gaierror as exc:
+        raise ValueError(f"无法解析目标域名: {hostname}") from exc
+
+    if not addr_infos:
+        raise ValueError(f"无法解析目标域名: {hostname}")
+
+    for info in addr_infos:
+        sockaddr = info[4]
+        if sockaddr:
+            _ensure_public_ip(str(sockaddr[0]))
+
+
+def _decode_html_bytes(raw_bytes: bytes, declared_encoding: str | None) -> str:
+    if declared_encoding:
+        try:
+            return raw_bytes.decode(declared_encoding)
+        except (LookupError, UnicodeDecodeError):
+            pass
+    try:
+        return raw_bytes.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        detected = chardet.detect(raw_bytes)
+        encoding = detected.get("encoding") or "gb18030"
+        return raw_bytes.decode(encoding, errors="replace")
+
+
+def _fetch_html(
+    url: str,
+    max_bytes: int = 10 * 1024 * 1024,
+    max_redirects: int = 5,
+    transport: httpx.BaseTransport | None = None,
+) -> str:
     headers = {
         "User-Agent": (
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -56,19 +133,62 @@ def _fetch_html(url: str) -> str:
         ),
         "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
     }
-    with httpx.Client(follow_redirects=True, timeout=20.0, headers=headers) as client:
-        resp = client.get(url)
-        resp.raise_for_status()
-        return resp.text
+    current_url = url.strip()
+    max_mb = max(1, max_bytes // (1024 * 1024))
+
+    with httpx.Client(
+        follow_redirects=False,
+        timeout=20.0,
+        headers=headers,
+        transport=transport,
+    ) as client:
+        for _hop in range(max_redirects + 1):
+            _validate_public_http_url(current_url)
+            with client.stream("GET", current_url) as resp:
+                if resp.is_redirect:
+                    location = resp.headers.get("location")
+                    if not location:
+                        raise ValueError("网页重定向响应缺少 Location 地址。")
+                    current_url = urljoin(current_url, location)
+                    continue
+
+                resp.raise_for_status()
+
+                content_type = (resp.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
+                if content_type and content_type not in _ALLOWED_CONTENT_TYPES:
+                    raise ValueError(
+                        f"目标链接不是网页 HTML（Content-Type: {content_type}），如为文档或图片请下载后通过阶段二本地上传。"
+                    )
+
+                content_length = resp.headers.get("content-length")
+                if content_length and content_length.strip().isdigit():
+                    if int(content_length.strip()) > max_bytes:
+                        raise ValueError(f"目标网页体积超过上限（最大 {max_mb} MB）。")
+
+                buf = bytearray()
+                for chunk in resp.iter_bytes(chunk_size=65536):
+                    buf.extend(chunk)
+                    if len(buf) > max_bytes:
+                        raise ValueError(f"目标网页体积超过上限（最大 {max_mb} MB）。")
+
+                return _decode_html_bytes(bytes(buf), resp.encoding)
+
+    raise ValueError("网页重定向次数过多。")
 
 
-def extract_url_to_markdown(url: str, output_dir: Path) -> ExtractedFileInfo:
+def extract_url_to_markdown(
+    url: str,
+    output_dir: Path,
+    max_bytes: int = 10 * 1024 * 1024,
+    transport: httpx.BaseTransport | None = None,
+) -> ExtractedFileInfo:
     """Stage 1: Extract webpage content via Trafilatura and archive as local .md with YAML Frontmatter."""
-    parsed = urlparse(url.strip())
+    clean_url = url.strip()
+    parsed = urlparse(clean_url)
     if parsed.scheme not in {"http", "https"} or not parsed.netloc:
         raise ValueError("请输入合法的 http:// 或 https:// 网页链接。")
 
-    html = _fetch_html(url.strip())
+    html = _fetch_html(clean_url, max_bytes=max_bytes, transport=transport)
     if not html or not html.strip():
         raise ValueError("未能获取到网页 HTML 内容，请检查链接是否可访问或存在反爬限制。")
 

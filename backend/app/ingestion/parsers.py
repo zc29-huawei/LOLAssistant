@@ -2,13 +2,14 @@ from __future__ import annotations
 
 import logging
 import re
+import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 import chardet
 import docx
-import fitz
+import pymupdf
 import yaml
 from docx.oxml.table import CT_Tbl
 from docx.oxml.text.paragraph import CT_P
@@ -20,6 +21,7 @@ logger = logging.getLogger(__name__)
 SUPPORTED_EXTENSIONS = {".md", ".txt", ".pdf", ".docx", ".png", ".jpg", ".jpeg", ".webp"}
 
 _ocr_engine = None
+_ocr_lock = threading.Lock()
 
 
 @dataclass
@@ -32,11 +34,15 @@ class ParsedDocument:
 
 def _get_ocr_engine():
     global _ocr_engine
-    if _ocr_engine is None:
+    if _ocr_engine is not None:
+        return _ocr_engine
+    with _ocr_lock:
+        if _ocr_engine is not None:
+            return _ocr_engine
         from rapidocr_onnxruntime import RapidOCR
 
         _ocr_engine = RapidOCR()
-    return _ocr_engine
+        return _ocr_engine
 
 
 def _run_rapid_ocr(image_input: str | bytes | Path) -> str:
@@ -128,39 +134,70 @@ def _parse_markdown_or_text(file_path: Path, original_filename: str) -> ParsedDo
     )
 
 
+def _overlaps_any_table(
+    b_rect: pymupdf.Rect,
+    center: pymupdf.Point,
+    table_entries: list[tuple[pymupdf.Rect, str]],
+) -> bool:
+    b_area = max(1.0, b_rect.get_area())
+    for t_rect, _ in table_entries:
+        if t_rect.contains(center):
+            return True
+        inter = b_rect & t_rect
+        if not inter.is_empty and (inter.get_area() / b_area) > 0.5:
+            return True
+    return False
+
+
 def _parse_pdf(file_path: Path, original_filename: str) -> ParsedDocument:
     pages_md: list[str] = []
     ocr_pages = 0
-    with fitz.open(file_path) as pdf:
+    with pymupdf.open(file_path) as pdf:
         page_count = len(pdf)
         for idx, page in enumerate(pdf, start=1):
             parts: list[str] = []
-            text = (page.get_text("text") or "").strip()
 
-            # Try extracting tables when supported
-            table_md_blocks: list[str] = []
+            table_entries: list[tuple[pymupdf.Rect, str]] = []
             try:
                 finder = page.find_tables()
                 for tbl in finder.tables:
                     md_tbl = tbl.to_markdown()
                     if md_tbl and md_tbl.strip():
-                        table_md_blocks.append(md_tbl.strip())
+                        table_entries.append((pymupdf.Rect(tbl.bbox), md_tbl.strip()))
             except Exception:
                 pass
 
-            if len(text) < 20 and not table_md_blocks:
-                # Scanned / image-heavy page fallback to local RapidOCR
-                pix = page.get_pixmap(dpi=200)
-                ocr_text = _run_rapid_ocr(pix.tobytes("png"))
-                if ocr_text.strip():
-                    parts.append(ocr_text.strip())
-                    ocr_pages += 1
+            if table_entries:
+                positioned_items: list[tuple[float, float, str]] = []
+                for block in page.get_text("blocks"):
+                    x0, y0, x1, y1, block_text, _block_no, block_type = block[:7]
+                    if block_type != 0:
+                        continue
+                    cleaned_block = str(block_text or "").strip()
+                    if not cleaned_block:
+                        continue
+                    b_rect = pymupdf.Rect(x0, y0, x1, y1)
+                    center = pymupdf.Point((x0 + x1) / 2.0, (y0 + y1) / 2.0)
+                    if _overlaps_any_table(b_rect, center, table_entries):
+                        continue
+                    positioned_items.append((float(y0), float(x0), cleaned_block))
+
+                for t_rect, md_tbl in table_entries:
+                    positioned_items.append((float(t_rect.y0), float(t_rect.x0), md_tbl))
+
+                positioned_items.sort(key=lambda item: (item[0], item[1]))
+                parts = [item[2] for item in positioned_items]
             else:
-                if text:
+                text = (page.get_text("text") or "").strip()
+                if len(text) < 20:
+                    # Scanned / image-heavy page fallback to local RapidOCR
+                    pix = page.get_pixmap(dpi=200)
+                    ocr_text = _run_rapid_ocr(pix.tobytes("png"))
+                    if ocr_text.strip():
+                        parts.append(ocr_text.strip())
+                        ocr_pages += 1
+                else:
                     parts.append(text)
-                for md_tbl in table_md_blocks:
-                    if md_tbl not in text:
-                        parts.append(md_tbl)
 
             if parts:
                 pages_md.append(f"## 第 {idx} 页\n\n" + "\n\n".join(parts))

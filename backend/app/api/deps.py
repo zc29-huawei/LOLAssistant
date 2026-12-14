@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from sqlalchemy import Engine
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.config import Settings
@@ -16,6 +17,7 @@ from app.rag_graph.graph import build_rag_graph
 @dataclass
 class AppServices:
     settings: Settings
+    engine: Engine
     session_factory: sessionmaker[Session]
     qdrant_store: QdrantStore
     embedder: EmbedderProtocol
@@ -27,6 +29,7 @@ class AppServices:
 
 def create_services(
     settings: Settings,
+    engine: Engine,
     session_factory: sessionmaker[Session],
     qdrant_store: QdrantStore,
     embedder: EmbedderProtocol,
@@ -48,6 +51,7 @@ def create_services(
     )
     return AppServices(
         settings=settings,
+        engine=engine,
         session_factory=session_factory,
         qdrant_store=qdrant_store,
         embedder=embedder,

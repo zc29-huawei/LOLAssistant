@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 
 from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
+from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.orm import selectinload
@@ -47,6 +48,24 @@ def _serialize_document_summary(doc: Document) -> dict:
     }
 
 
+def _run_ingest_bytes(
+    services: AppServices,
+    filename: str,
+    file_bytes: bytes,
+    params: ChunkParams,
+    force_overwrite: bool,
+) -> dict:
+    with services.session_factory() as db:
+        doc = services.indexer.ingest_bytes(
+            db=db,
+            filename=filename,
+            file_bytes=file_bytes,
+            chunk_params=params,
+            force_overwrite=force_overwrite,
+        )
+        return _serialize_document_summary(doc)
+
+
 @router.post("/upload")
 async def upload_document(
     request: Request,
@@ -58,9 +77,20 @@ async def upload_document(
     force_overwrite: bool = Form(False),
 ):
     services: AppServices = request.app.state.services
-    if not file.filename:
-        raise HTTPException(status_code=400, detail="上传文件缺少文件名。")
-    file_bytes = await file.read()
+    max_bytes = services.settings.max_upload_size_bytes
+    try:
+        if not file.filename:
+            raise HTTPException(status_code=400, detail="上传文件缺少文件名。")
+        file_bytes = await file.read(max_bytes + 1)
+    finally:
+        await file.close()
+
+    if len(file_bytes) > max_bytes:
+        max_mb = max(1, max_bytes // (1024 * 1024))
+        raise HTTPException(
+            status_code=413,
+            detail=f"上传文件超过大小上限（最大 {max_mb} MB）。",
+        )
     if not file_bytes:
         raise HTTPException(status_code=400, detail="上传文件为空。")
 
@@ -82,25 +112,24 @@ async def upload_document(
         force_overwrite,
     )
 
-    with services.session_factory() as db:
-        try:
-            doc = services.indexer.ingest_bytes(
-                db=db,
-                filename=file.filename,
-                file_bytes=file_bytes,
-                chunk_params=params,
-                force_overwrite=force_overwrite,
-            )
-            return _serialize_document_summary(doc)
-        except DuplicateDocumentError as exc:
-            logger.warning("[Documents] 重复文档拦截 (%s): %s", file.filename, exc)
-            raise HTTPException(status_code=409, detail=str(exc)) from exc
-        except ValueError as exc:
-            logger.warning("[Documents] 文档解析/切分校验失败 (%s): %s", file.filename, exc)
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-        except Exception as exc:
-            logger.exception("[Documents] 文档上传入库异常 (%s)", file.filename)
-            raise HTTPException(status_code=500, detail=f"文档入库失败: {exc}") from exc
+    try:
+        return await run_in_threadpool(
+            _run_ingest_bytes,
+            services,
+            file.filename,
+            file_bytes,
+            params,
+            force_overwrite,
+        )
+    except DuplicateDocumentError as exc:
+        logger.warning("[Documents] 重复文档拦截 (%s): %s", file.filename, exc)
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ValueError as exc:
+        logger.warning("[Documents] 文档解析/切分校验失败 (%s): %s", file.filename, exc)
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("[Documents] 文档上传入库异常 (%s)", file.filename)
+        raise HTTPException(status_code=500, detail=f"文档入库失败: {exc}") from exc
 
 
 @router.post("/ingest-server-file")
@@ -116,6 +145,14 @@ def ingest_server_file(payload: IngestServerFileRequest, request: Request):
         path, _ = read_archive_file(target_dir, payload.filename)
     except (ValueError, FileNotFoundError) as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    max_bytes = services.settings.max_upload_size_bytes
+    if path.stat().st_size > max_bytes:
+        max_mb = max(1, max_bytes // (1024 * 1024))
+        raise HTTPException(
+            status_code=413,
+            detail=f"归档文件超过大小上限（最大 {max_mb} MB）。",
+        )
 
     params = ChunkParams(
         parent_chunk_size=payload.parent_chunk_size,

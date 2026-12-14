@@ -11,12 +11,14 @@ class RAGGraphState(TypedDict, total=False):
     search_query: str
     rewritten_queries: list[dict[str, Any]]
     retry_count: int
+    retry_query_unchanged: bool
 
     # Retrieval & parent hydration
     retrieved_children: list[dict[str, Any]]
     recalled_parents: list[dict[str, Any]]
 
     # Reranking & routing
+    rerank_score_cache: dict[str, float]
     reranked_parents: list[dict[str, Any]]
     selected_parents: list[dict[str, Any]]
     route_decision: Literal[

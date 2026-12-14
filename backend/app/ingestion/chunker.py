@@ -4,7 +4,15 @@ import re
 from dataclasses import dataclass, field
 
 _HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
+_FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})")
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[。！？；.!?\n])")
+
+
+@dataclass
+class _RawSection:
+    stack: tuple[tuple[int, str], ...]
+    section_path: str
+    text: str
 
 
 @dataclass
@@ -63,38 +71,124 @@ def _split_text_with_overlap(text: str, max_size: int, overlap: int) -> list[str
     return chunks
 
 
-def _extract_sections(markdown_text: str) -> list[tuple[str, str]]:
-    """Parse Markdown into (section_path, section_text) blocks preserving heading hierarchy."""
+def _extract_sections(markdown_text: str) -> list[_RawSection]:
+    """Parse Markdown into non-empty sections preserving heading hierarchy and ignoring headings in code fences."""
     heading_stack: list[tuple[int, str]] = []
-    sections: list[tuple[str, str]] = []
-    buffer: list[str] = []
-    current_path = ""
+    sections: list[_RawSection] = []
+    current_heading_line: str | None = None
+    body_lines: list[str] = []
+    fence_char: str | None = None
+    fence_len = 0
 
     def flush():
-        nonlocal buffer
-        body = "\n".join(buffer).strip()
+        nonlocal body_lines
+        body = "\n".join(body_lines).strip()
         if body:
-            sections.append((current_path, body))
-        buffer = []
+            section_text = f"{current_heading_line}\n{body}" if current_heading_line else body
+            stack_snapshot = tuple(heading_stack)
+            section_path = " > ".join(item[1] for item in stack_snapshot)
+            sections.append(
+                _RawSection(
+                    stack=stack_snapshot,
+                    section_path=section_path,
+                    text=section_text,
+                )
+            )
+        body_lines = []
 
     for line in markdown_text.split("\n"):
-        match = _HEADING_RE.match(line)
-        if match:
-            flush()
-            level = len(match.group(1))
-            title = match.group(2).strip()
-            while heading_stack and heading_stack[-1][0] >= level:
-                heading_stack.pop()
-            heading_stack.append((level, title))
-            current_path = " > ".join(item[1] for item in heading_stack)
-            buffer.append(line)
-        else:
-            buffer.append(line)
+        fence_match = _FENCE_RE.match(line)
+        if fence_match:
+            marker = fence_match.group(1)
+            if fence_char is None:
+                fence_char = marker[0]
+                fence_len = len(marker)
+            elif marker[0] == fence_char and len(marker) >= fence_len:
+                fence_char = None
+                fence_len = 0
+            body_lines.append(line)
+            continue
+
+        if fence_char is None:
+            match = _HEADING_RE.match(line)
+            if match:
+                flush()
+                level = len(match.group(1))
+                title = match.group(2).strip()
+                while heading_stack and heading_stack[-1][0] >= level:
+                    heading_stack.pop()
+                heading_stack.append((level, title))
+                current_heading_line = line
+                continue
+
+        body_lines.append(line)
 
     flush()
     if not sections and markdown_text.strip():
-        sections.append(("", markdown_text.strip()))
+        stack_snapshot = tuple(heading_stack)
+        sections.append(
+            _RawSection(
+                stack=stack_snapshot,
+                section_path=" > ".join(item[1] for item in stack_snapshot),
+                text=markdown_text.strip(),
+            )
+        )
     return sections
+
+
+def _major_group(stack: tuple[tuple[int, str], ...]) -> tuple[tuple[int, str], ...]:
+    if not stack:
+        return ()
+    for idx, (lvl, _title) in enumerate(stack):
+        if lvl >= 2:
+            return stack[: idx + 1]
+    return stack[:1]
+
+
+def _finalize_merged_group(
+    group_key: tuple[tuple[int, str], ...],
+    members: list[_RawSection],
+) -> tuple[str, str]:
+    merged_text = "\n\n".join(m.text for m in members)
+    if not group_key:
+        return (members[0].section_path, merged_text)
+    base_titles = [t for _, t in group_key]
+    unique_subs: list[str] = []
+    for m in members:
+        sub = " > ".join(t for _, t in m.stack[len(group_key) :])
+        if sub and sub not in unique_subs:
+            unique_subs.append(sub)
+    if not unique_subs:
+        merged_path = " > ".join(base_titles)
+    elif len(unique_subs) == 1:
+        merged_path = " > ".join([*base_titles, unique_subs[0]])
+    else:
+        merged_path = " > ".join([*base_titles, " / ".join(unique_subs)])
+    return (merged_path, merged_text)
+
+
+def _merge_short_sections(sections: list[_RawSection], parent_size: int) -> list[tuple[str, str]]:
+    """Aggregate short consecutive subsections under the same H1/H2 chapter up to parent_size."""
+    if not sections:
+        return []
+    merged: list[tuple[str, str]] = []
+    acc_group = _major_group(sections[0].stack)
+    acc_members: list[_RawSection] = [sections[0]]
+    acc_len = len(sections[0].text)
+
+    for sec in sections[1:]:
+        sec_group = _major_group(sec.stack)
+        if acc_group and sec_group == acc_group and (acc_len + 2 + len(sec.text)) <= parent_size:
+            acc_members.append(sec)
+            acc_len += 2 + len(sec.text)
+        else:
+            merged.append(_finalize_merged_group(acc_group, acc_members))
+            acc_group = sec_group
+            acc_members = [sec]
+            acc_len = len(sec.text)
+
+    merged.append(_finalize_merged_group(acc_group, acc_members))
+    return merged
 
 
 def split_parent_child(
@@ -111,10 +205,9 @@ def split_parent_child(
     child_size = max(80, min(child_size, parent_size))
     child_overlap = max(0, min(child_overlap, child_size // 2))
 
-    sections = _extract_sections(markdown_text)
+    raw_sections = _extract_sections(markdown_text)
+    sections = _merge_short_sections(raw_sections, parent_size)
 
-    # Merge tiny sibling sections only when they share the exact same section_path,
-    # otherwise preserve section boundaries cleanly and split long sections.
     parent_drafts: list[ParentChunkDraft] = []
     parent_idx = 0
 
