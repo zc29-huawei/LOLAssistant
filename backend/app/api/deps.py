@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 
 from sqlalchemy import Engine
@@ -11,6 +12,7 @@ from app.db.qdrant_store import QdrantStore
 from app.dictionary.entity_tagger import EntityTagger
 from app.dictionary.sync_service import DictionarySyncService
 from app.ingestion.indexer import DocumentIndexer
+from app.ingestion.parsers import _run_rapid_ocr
 from app.models.bge_embedder import EmbedderProtocol
 from app.models.bge_reranker import RerankerProtocol
 from app.models.llm_client import LLMClientProtocol
@@ -34,6 +36,7 @@ class AppServices:
     rag_nodes: RAGGraphNodes
     retrieval_graph: object
     rag_graph: object
+    ocr_reader: Callable[[bytes], str]
 
 
 def create_services(
@@ -44,6 +47,7 @@ def create_services(
     embedder: EmbedderProtocol,
     reranker: RerankerProtocol,
     llm_client: LLMClientProtocol,
+    ocr_reader: Callable[[bytes], str] | None = None,
 ) -> AppServices:
     entity_tagger = EntityTagger()
     dictionary_sync = DictionarySyncService(settings=settings)
@@ -92,4 +96,5 @@ def create_services(
         rag_nodes=rag_nodes,
         retrieval_graph=retrieval_graph,
         rag_graph=rag_graph,
+        ocr_reader=ocr_reader or _run_rapid_ocr,
     )

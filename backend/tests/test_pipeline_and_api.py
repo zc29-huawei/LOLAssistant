@@ -1317,3 +1317,84 @@ def test_phase2_two_level_answer_cache_and_invalidation(tmp_path: Path):
         del_res = client.delete("/api/chat/cache")
         assert del_res.status_code == 200
         assert del_res.json()["cleared"] == 0
+
+
+def test_phase3_ocr_augments_fuzzy_matching_and_match_context(tmp_path: Path):
+    class ContextCaptureLLM(FakeLLMClient):
+        def __init__(self):
+            self.last_prompt = ""
+
+        def chat(
+            self,
+            system_prompt: str,
+            user_prompt: str,
+            temperature: float = 0.2,
+            max_tokens: int | None = None,
+            model: str | None = None,
+        ) -> str:
+            if "本局对局上下文" in user_prompt or "官方结构化字典" in user_prompt:
+                self.last_prompt = user_prompt
+            return super().chat(system_prompt, user_prompt, temperature)
+
+    def fake_ocr(_image_bytes: bytes) -> str:
+        # Simulate minor RapidOCR typos: 珠光护平 -> 珠光护手, 你模不到 -> 你摸不到
+        return "拉克丝 请选择强化符文\n珠光护平\n尤里卡\n你模不到\n刷新"
+
+    sub = tmp_path / "phase3_ocr"
+    settings = Settings(
+        project_root=sub,
+        database_url=f"sqlite:///{(sub / 'ocr.db').as_posix()}",
+        qdrant_mode="memory",
+        qdrant_collection="hextech_ocr_test",
+        embedding_dim=1024,
+        rerank_score_threshold=0.2,
+    )
+    llm = ContextCaptureLLM()
+    app = create_app(
+        settings=settings,
+        qdrant_store=QdrantStore(settings=settings),
+        embedder=DeterministicEmbedder(dim=1024),
+        reranker=LexicalOverlapReranker(),
+        llm_client=llm,
+        ocr_reader=fake_ocr,
+    )
+
+    with TestClient(app) as client:
+        # 1. Valid screenshot upload -> exact + fuzzy match 3 augments + detect hero
+        res_ocr = client.post(
+            "/api/chat/ocr-augments",
+            files={"file": ("pick.png", b"\x89PNG\r\n\x1a\nfake", "image/png")},
+        )
+        assert res_ocr.status_code == 200
+        body = res_ocr.json()
+        names = [c["name_zh"] for c in body["candidates"]]
+        assert len(names) == 3
+        assert set(names) == {"珠光护手", "尤里卡", "你摸不到"}
+        assert body["detected_hero"]["id"] == "Lux"
+        eureka = next(c for c in body["candidates"] if c["name_zh"] == "尤里卡")
+        jg = next(c for c in body["candidates"] if c["name_zh"] == "珠光护手")
+        assert eureka["confidence"] == 1.0
+        assert 0.66 <= jg["confidence"] < 1.0
+
+        # 2. Invalid non-image file rejected with 400
+        res_bad = client.post(
+            "/api/chat/ocr-augments",
+            files={"file": ("notes.txt", b"hello", "text/plain")},
+        )
+        assert res_bad.status_code == 400
+
+        # 3. Structured ask with owned_augments + enemy_profile injects match context into prompt
+        res_ask = client.post(
+            "/api/chat/ask",
+            json={
+                "hero": "拉克丝",
+                "candidates": ["珠光护手", "尤里卡", "你摸不到"],
+                "owned_augments": ["由心及物"],
+                "enemy_profile": "敌方多坦克/心之钢、敌方多回复/吸血",
+                "answer_mode": "fast",
+            },
+        )
+        assert res_ask.status_code == 200
+        assert "【本局对局上下文】" in llm.last_prompt
+        assert "由心及物" in llm.last_prompt
+        assert "敌方多坦克/心之钢" in llm.last_prompt

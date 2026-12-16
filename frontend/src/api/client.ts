@@ -189,6 +189,44 @@ export interface DictionarySummary {
   snapshot_exists: boolean
 }
 
+export interface ChampionItem {
+  id: string
+  hero_numeric_id?: string | null
+  name_zh: string
+  title_zh: string
+  name_en: string
+  roles: string[]
+  aliases: string[]
+  pinyin_full: string
+  pinyin_initials: string
+  aram_tier?: string | null
+  aram_win_rate?: number | null
+  icon_url?: string | null
+  patch_version?: string | null
+}
+
+export interface OcrAugmentCandidate {
+  id: string
+  name_zh: string
+  rarity: 'silver' | 'gold' | 'prismatic' | string
+  description_zh: string
+  confidence: number
+  matched_text: string
+}
+
+export interface OcrAugmentsResponse {
+  raw_text: string
+  candidates: OcrAugmentCandidate[]
+  detected_hero?: {
+    id: string
+    name_zh: string
+    title_zh?: string | null
+    aram_tier?: string | null
+    aram_win_rate?: number | null
+  } | null
+  elapsed_ms: number
+}
+
 export interface AugmentItem {
   id: string
   api_name?: string | null
@@ -481,6 +519,15 @@ export const api = {
       method: 'DELETE',
     }),
 
+  ocrAugments: (file: File | Blob, filename = 'clipboard.png') => {
+    const form = new FormData()
+    form.append('file', file, file instanceof File ? file.name : filename)
+    return requestJson<OcrAugmentsResponse>('/api/chat/ocr-augments', {
+      method: 'POST',
+      body: form,
+    })
+  },
+
   listTraces: (routeDecision?: string) => {
     const qs = routeDecision ? `?route_decision=${encodeURIComponent(routeDecision)}` : ''
     return requestJson<{ traces: TraceListItem[] }>(`/api/traces${qs}`)
@@ -501,6 +548,14 @@ export const api = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ overwrite_custom: overwriteCustom }),
     }),
+
+  listChampions: (params?: { q?: string; limit?: number }) => {
+    const sp = new URLSearchParams()
+    if (params?.q) sp.set('q', params.q)
+    if (params?.limit) sp.set('limit', String(params.limit))
+    const qs = sp.toString() ? `?${sp.toString()}` : ''
+    return requestJson<{ total: number; champions: ChampionItem[] }>(`/api/dictionary/champions${qs}`)
+  },
 
   listAugments: (params?: { q?: string; rarity?: string; limit?: number }) => {
     const sp = new URLSearchParams()

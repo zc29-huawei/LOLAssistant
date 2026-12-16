@@ -43,6 +43,7 @@ def create_app(
     embedder: EmbedderProtocol | None = None,
     reranker: RerankerProtocol | None = None,
     llm_client: LLMClientProtocol | None = None,
+    ocr_reader=None,
 ) -> FastAPI:
     setup_logging()
     cfg = settings or get_settings()
@@ -62,6 +63,7 @@ def create_app(
         embedder=emb,
         reranker=rr,
         llm_client=llm,
+        ocr_reader=ocr_reader,
     )
 
     @asynccontextmanager

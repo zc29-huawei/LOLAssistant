@@ -6,12 +6,13 @@ import time
 from collections.abc import Iterator
 from typing import Any, Literal
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, File, HTTPException, Request, UploadFile
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 from app.api.deps import AppServices
 from app.cache.answer_cache import build_cache_key
+from app.dictionary.ocr_matcher import match_ocr_text_to_entities
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/chat", tags=["LangGraph Hextech Advisor"])
@@ -401,3 +402,47 @@ def clear_answer_cache(request: Request):
     services: AppServices = request.app.state.services
     deleted = services.answer_cache.invalidate_all("手动清空")
     return {"cleared": deleted}
+
+
+_ALLOWED_OCR_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
+_MAX_OCR_IMAGE_BYTES = 10 * 1024 * 1024
+
+
+@router.post("/ocr-augments")
+async def ocr_augments_from_screenshot(request: Request, file: UploadFile = File(...)):
+    """Recognize 3 candidate Hextech augments (and hero if present) from a user-pasted screenshot."""
+    services: AppServices = request.app.state.services
+    filename = (file.filename or "clipboard.png").strip()
+    content_type = (file.content_type or "").lower()
+    suffix = ("." + filename.rsplit(".", 1)[-1].lower()) if "." in filename else ""
+    if not content_type.startswith("image/") and suffix not in _ALLOWED_OCR_IMAGE_EXTS:
+        raise HTTPException(status_code=400, detail="请上传或粘贴 PNG / JPG / WEBP 格式的选牌截图。")
+
+    raw_bytes = await file.read(_MAX_OCR_IMAGE_BYTES + 1)
+    if not raw_bytes:
+        raise HTTPException(status_code=400, detail="图片内容为空。")
+    if len(raw_bytes) > _MAX_OCR_IMAGE_BYTES:
+        raise HTTPException(status_code=413, detail="截图文件过大，请控制在 10MB 以内。")
+
+    t0 = time.perf_counter()
+    try:
+        raw_text = services.ocr_reader(raw_bytes)
+    except Exception as exc:
+        logger.exception("[Chat][OCR] RapidOCR 识别失败 | filename=%s", filename)
+        raise HTTPException(status_code=500, detail=f"截图 OCR 识别失败: {exc}") from exc
+
+    with services.session_factory() as db:
+        matched = match_ocr_text_to_entities(
+            db=db,
+            raw_text=raw_text,
+            entity_tagger=services.entity_tagger,
+            max_candidates=3,
+        )
+    elapsed_ms = int((time.perf_counter() - t0) * 1000)
+    logger.info(
+        "[Chat][OCR] 截图识牌完成 (%dms) | 识别海克斯=%s | 识别英雄=%s",
+        elapsed_ms,
+        [c["name_zh"] for c in matched["candidates"]],
+        matched["detected_hero"]["name_zh"] if matched["detected_hero"] else None,
+    )
+    return {**matched, "elapsed_ms": elapsed_ms}
