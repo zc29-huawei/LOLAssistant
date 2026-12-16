@@ -7,6 +7,8 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from app.config import Settings
 from app.db.qdrant_store import QdrantStore
+from app.dictionary.entity_tagger import EntityTagger
+from app.dictionary.sync_service import DictionarySyncService
 from app.ingestion.indexer import DocumentIndexer
 from app.models.bge_embedder import EmbedderProtocol
 from app.models.bge_reranker import RerankerProtocol
@@ -24,6 +26,8 @@ class AppServices:
     embedder: EmbedderProtocol
     reranker: RerankerProtocol
     llm_client: LLMClientProtocol
+    entity_tagger: EntityTagger
+    dictionary_sync: DictionarySyncService
     indexer: DocumentIndexer
     rag_nodes: RAGGraphNodes
     retrieval_graph: object
@@ -39,10 +43,13 @@ def create_services(
     reranker: RerankerProtocol,
     llm_client: LLMClientProtocol,
 ) -> AppServices:
+    entity_tagger = EntityTagger()
+    dictionary_sync = DictionarySyncService(settings=settings)
     indexer = DocumentIndexer(
         qdrant_store=qdrant_store,
         embedder=embedder,
         settings=settings,
+        entity_tagger=entity_tagger,
     )
     rag_nodes = RAGGraphNodes(
         session_factory=session_factory,
@@ -51,6 +58,7 @@ def create_services(
         reranker=reranker,
         llm_client=llm_client,
         settings=settings,
+        entity_tagger=entity_tagger,
     )
     retrieval_graph = build_retrieval_graph(nodes=rag_nodes)
     rag_graph = build_rag_graph(
@@ -70,6 +78,8 @@ def create_services(
         embedder=embedder,
         reranker=reranker,
         llm_client=llm_client,
+        entity_tagger=entity_tagger,
+        dictionary_sync=dictionary_sync,
         indexer=indexer,
         rag_nodes=rag_nodes,
         retrieval_graph=retrieval_graph,

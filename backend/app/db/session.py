@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Generator
 
-from sqlalchemy import Engine, create_engine, event
+from sqlalchemy import Engine, create_engine, event, inspect, text
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.config import get_settings
@@ -67,8 +67,19 @@ def get_session_factory() -> sessionmaker[Session]:
     return _session_factory
 
 
+def ensure_schema_upgrades(engine: Engine) -> None:
+    """Create missing tables and idempotently add new columns to pre-existing tables."""
+    Base.metadata.create_all(bind=engine)
+    inspector = inspect(engine)
+    if inspector.has_table("documents"):
+        col_names = {col["name"] for col in inspector.get_columns("documents")}
+        if "patch_version" not in col_names:
+            with engine.begin() as conn:
+                conn.execute(text("ALTER TABLE documents ADD COLUMN patch_version VARCHAR(32)"))
+
+
 def init_db() -> None:
-    Base.metadata.create_all(bind=get_engine())
+    ensure_schema_upgrades(get_engine())
 
 
 def get_db() -> Generator[Session, None, None]:

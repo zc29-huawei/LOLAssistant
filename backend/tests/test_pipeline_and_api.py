@@ -438,9 +438,10 @@ def test_failed_ingest_recovery_status_filter_and_upload_limit(tmp_path: Path):
 
         ask_res = client.post("/api/chat/ask", json={"query": "盖伦一板一眼怎么玩"})
         assert ask_res.status_code == 200
-        assert ask_res.json()["route_decision"] == "fallback_no_evidence"
+        # Failed doc chunks must be strictly excluded from RAG retrieval
         assert ask_res.json()["trace"]["retrieved_children"] == []
         assert ask_res.json()["trace"]["recalled_parents"] == []
+        assert ask_res.json()["route_decision"] == "structured_grounded"
 
 
 def test_ssrf_blocking_and_webpage_size_limit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
@@ -748,3 +749,270 @@ def test_sse_streaming_and_fast_detailed_answer_modes(tmp_path: Path):
 
         with app.state.services.session_factory() as db:
             assert db.scalar(select(func.count(QueryTrace.id))) == 3
+
+
+def test_dictionary_pinyin_remote_sync_override_and_csv_import(tmp_path: Path):
+    sub = tmp_path / "dict_test"
+    settings = Settings(
+        project_root=sub,
+        database_url=f"sqlite:///{(sub / 'dict.db').as_posix()}",
+        qdrant_mode="memory",
+        qdrant_collection="hextech_dict_test",
+        embedding_dim=1024,
+    )
+    app = create_app(
+        settings=settings,
+        qdrant_store=QdrantStore(settings=settings),
+        embedder=DeterministicEmbedder(dim=1024),
+        reranker=LexicalOverlapReranker(),
+        llm_client=FakeLLMClient(),
+    )
+
+    with TestClient(app) as client:
+        # 1. Startup auto-seeded dictionary & pinyin initial search works
+        summary = client.get("/api/dictionary/summary")
+        assert summary.status_code == 200
+        assert summary.json()["champions"] >= 10
+        assert summary.json()["augments"] >= 10
+        assert summary.json()["stats"] >= 5
+
+        py_search = client.get("/api/dictionary/augments", params={"q": "zghs"})
+        assert py_search.status_code == 200
+        augs = py_search.json()["augments"]
+        assert any(a["name_zh"] == "珠光护手" and a["pinyin_initials"] == "zghs" for a in augs)
+
+        # 2. Custom override augment is protected during remote sync
+        up_res = client.post(
+            "/api/dictionary/augments",
+            json={
+                "id": "jeweled_gauntlet",
+                "name_zh": "珠光护手",
+                "name_en": "Jeweled Gauntlet",
+                "rarity": "prismatic",
+                "description_zh": "手动覆写测试：技能暴击造成145%伤害。",
+                "aliases": ["宝石手套"],
+                "tags": ["技能暴击"],
+                "patch_version": "26.25",
+            },
+        )
+        assert up_res.status_code == 200
+        assert up_res.json()["is_custom_override"] is True
+
+        # 3. Remote sync via MockTransport verifies Tencent title/name swap & override protection
+        def mock_handler(req: httpx.Request) -> httpx.Response:
+            u = str(req.url)
+            if "hero_list.js" in u:
+                return httpx.Response(
+                    200,
+                    json={
+                        "hero": [
+                            {
+                                "heroId": "1",
+                                "name": "黑暗之女",
+                                "alias": "Annie",
+                                "title": "安妮",
+                                "roles": ["mage"],
+                            }
+                        ]
+                    },
+                )
+            if "items.js" in u:
+                return httpx.Response(
+                    200,
+                    json={
+                        "items": [
+                            {
+                                "itemId": "1001",
+                                "name": "鞋子",
+                                "total": "300",
+                                "brawl_mode_desc": "25移动速度",
+                                "types": ["Boots"],
+                            }
+                        ]
+                    },
+                )
+            if "arammayhem.com" in u:
+                return httpx.Response(
+                    200,
+                    json={
+                        "patch": "26.24",
+                        "champions": [
+                            {
+                                "championId": "Annie",
+                                "name": {"en": "Annie", "zh-CN": "黑暗之女"},
+                                "title": {"zh-CN": "安妮"},
+                                "tier": "S",
+                                "winRate": "54.20%",
+                            }
+                        ],
+                        "augments": [
+                            {
+                                "id": "jeweled_gauntlet",
+                                "name": {"en": "Jeweled Gauntlet", "zh-CN": "珠光护手"},
+                                "rarity": "prismatic",
+                                "description": {"zh-CN": "远程默认描述不应覆盖手动覆写"},
+                            },
+                            {
+                                "id": "test_nova",
+                                "name": {"en": "Test Nova", "zh-CN": "测试新星"},
+                                "rarity": "gold",
+                                "description": {"zh-CN": "[stat:ap]法强[/stat]提升50点。"},
+                            },
+                        ],
+                        "synergySets": [
+                            {
+                                "id": "archmage",
+                                "name": {"en": "Archmage", "zh-CN": "大法师"},
+                                "augments": ["Test Nova"],
+                            }
+                        ],
+                        "combos": [
+                            {
+                                "championId": "Annie",
+                                "augmentIds": ["test_nova"],
+                                "tier": "S+",
+                                "desc": {"zh-CN": "安妮配测试新星爆发极高"},
+                            }
+                        ],
+                    },
+                )
+            if "cherry-augments.json" in u:
+                return httpx.Response(
+                    200,
+                    json=[{"augmentNameId": "ARAM_TestNova", "nameTRA": "测试新星"}],
+                )
+            return httpx.Response(404)
+
+        with app.state.services.session_factory() as db:
+            sync_res = app.state.services.dictionary_sync.sync_from_remote(
+                db,
+                overwrite_custom=False,
+                transport=httpx.MockTransport(mock_handler),
+                save_snapshot=True,
+            )
+            assert sync_res["patch_version"] == "26.24"
+            assert app.state.services.dictionary_sync.snapshot_path.is_file()
+
+        # Verify Tencent title/name mapping: Annie -> name_zh="安妮", title_zh="黑暗之女"
+        champ_res = client.get("/api/dictionary/champions", params={"q": "an"})
+        assert champ_res.status_code == 200
+        annie = next(c for c in champ_res.json()["champions"] if c["id"] == "Annie")
+        assert annie["name_zh"] == "安妮"
+        assert annie["title_zh"] == "黑暗之女"
+        assert annie["aram_win_rate"] == 54.2
+
+        # Verify custom override preserved & markup cleaned + api_name enriched on new augment
+        jg = next(a for a in client.get("/api/dictionary/augments", params={"q": "珠光护手"}).json()["augments"] if a["id"] == "jeweled_gauntlet")
+        assert "手动覆写测试" in jg["description_zh"]
+        nova = next(a for a in client.get("/api/dictionary/augments", params={"q": "csxx"}).json()["augments"] if a["id"] == "test_nova")
+        assert nova["description_zh"] == "法强提升50点。"
+        assert nova["api_name"] == "ARAM_TestNova"
+        assert "大法师" in nova["tags"]
+
+        # 4. CSV batch import of hero_augment_stats
+        csv_body = (
+            "champion,augment,tier,win_rate,pick_rate,synergy_note\n"
+            "安妮,测试新星,S+,60.1,11.2,导入覆盖胜率测试\n"
+        )
+        imp_res = client.post(
+            "/api/dictionary/stats/import",
+            json={"format": "csv", "csv_text": csv_body, "patch_version": "26.25"},
+        )
+        assert imp_res.status_code == 200
+        assert imp_res.json()["imported"] == 1
+        stats_res = client.get("/api/dictionary/stats", params={"champion": "安妮"})
+        assert stats_res.status_code == 200
+        assert any(s["win_rate"] == 60.1 and s["source"] == "import" for s in stats_res.json()["stats"])
+
+
+def test_entity_tagging_patch_boost_and_three_engine_fusion(tmp_path: Path):
+    class PromptCaptureLLM(FakeLLMClient):
+        def __init__(self):
+            self.last_advice_prompt = ""
+
+        def chat(
+            self,
+            system_prompt: str,
+            user_prompt: str,
+            temperature: float = 0.2,
+            max_tokens: int | None = None,
+        ) -> str:
+            if "官方结构化字典" in user_prompt:
+                self.last_advice_prompt = user_prompt
+            return super().chat(system_prompt, user_prompt, temperature)
+
+    sub = tmp_path / "three_engine"
+    settings = Settings(
+        project_root=sub,
+        database_url=f"sqlite:///{(sub / 'te.db').as_posix()}",
+        qdrant_mode="memory",
+        qdrant_collection="hextech_te_test",
+        embedding_dim=1024,
+        rerank_score_threshold=0.35,
+    )
+    llm = PromptCaptureLLM()
+    app = create_app(
+        settings=settings,
+        qdrant_store=QdrantStore(settings=settings),
+        embedder=DeterministicEmbedder(dim=1024),
+        reranker=LexicalOverlapReranker(),
+        llm_client=llm,
+    )
+
+    old_doc = "# 拉克丝旧版攻略\n\n## 拉克丝\n\n拉克丝刷出珠光护手和尤里卡优先珠光护手。".encode("utf-8")
+    new_doc = "# 拉克丝新版攻略\n\n## 拉克丝\n\n拉克丝刷出珠光护手和尤里卡优先珠光护手！".encode("utf-8")
+
+    with TestClient(app) as client:
+        r_old = client.post(
+            "/api/documents/upload",
+            files={"file": ("lux_old.md", old_doc, "text/markdown")},
+            data={"patch_version": "16.10"},
+        )
+        assert r_old.status_code == 200
+        assert r_old.json()["patch_version"] == "16.10"
+        assert "Lux" in r_old.json()["hero_tags"]
+        assert "jeweled_gauntlet" in r_old.json()["augment_tags"]
+
+        r_new = client.post(
+            "/api/documents/upload",
+            files={"file": ("lux_new.md", new_doc, "text/markdown")},
+            data={"patch_version": "26.24"},
+        )
+        assert r_new.status_code == 200
+        assert r_new.json()["patch_version"] == "26.24"
+
+        # 1. Newer patch (26.24) must outrank older patch (16.10) & prompt must fuse official + stats + RAG
+        res_lux = client.post(
+            "/api/chat/ask",
+            json={"query": "光辉刷出珠光护手和尤里卡选哪个？"},
+        )
+        assert res_lux.status_code == 200
+        body = res_lux.json()
+        assert body["route_decision"] == "answered"
+        assert "Lux" in body["trace"]["detected_heroes"]
+        assert "jeweled_gauntlet" in body["trace"]["detected_augments"]
+        reranked = body["trace"]["reranked_parents"]
+        assert reranked[0]["patch_version"] == "26.24"
+        assert "【一、官方结构化字典与统计梯度基准】" in llm.last_advice_prompt
+        assert "【二、知识库社区攻略参考证据】" in llm.last_advice_prompt
+
+        # 2. Cold hero (艾翁) with ZERO RAG articles still gets structured_grounded answer from official dictionary + stats
+        res_cold = client.post(
+            "/api/chat/ask",
+            json={"query": "艾翁刷出全心为你和坚若磐石选哪个？"},
+        )
+        assert res_cold.status_code == 200
+        cold_body = res_cold.json()
+        assert cold_body["route_decision"] == "structured_grounded"
+        assert cold_body["citations"] == []
+        assert "Ivern" in cold_body["trace"]["detected_heroes"]
+        assert "all_for_you" in cold_body["trace"]["detected_augments"]
+        assert "全心为你" in llm.last_advice_prompt
+
+        # 3. Unrelated non-LoL query still falls back safely
+        res_fb = client.post(
+            "/api/chat/ask",
+            json={"query": "相对论与广义麦克斯韦方程组推导"},
+        )
+        assert res_fb.status_code == 200
+        assert res_fb.json()["route_decision"] == "fallback_no_evidence"

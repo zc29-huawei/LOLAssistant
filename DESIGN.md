@@ -1,6 +1,6 @@
 # LOLassistent — 英雄联盟海克斯大乱斗 RAG 决策助手架构设计文档
 
-> **版本**：v1.0 (MVP 架构蓝图)  
+> **版本**：v2.0 (准商用实战演进架构 — 阶段一落地)  
 > **目标路径**：`D:\LOLassistent`  
 > **定位**：基于 **LangGraph + Qdrant + PostgreSQL + 本地 BGE 模型** 构建的**全链路工程可追溯化**《英雄联盟》海克斯大乱斗（符文大乱斗）RAG 决策助手。
 
@@ -587,3 +587,47 @@ RERANK_SCORE_THRESHOLD=0.35
   - 构建 React + TypeScript + Vite + Tailwind 双视图应用：海克斯问答页 + 全链路 Trace 抽屉面板、开发者知识库工程工作台（URL 提取落盘、多格式上传与切分参数面板、文档清洗对比与父子块树状预览弹窗、历史 Trace 回放）。
 - **Phase 5：端到端联调与文档完善**
   - 编写完整 `README.md` 启动指南，对解析、切分、混合检索、重排、路由兜底及级联删除做单元测试与全链路联调验证。
+
+---
+
+## 9. V2 准商用实战演进架构设计（三引擎融合 + 三级加速 + 局内零风控联动）
+
+基于 v1.0 MVP 上线验证与实战反馈，V2 架构在不牺牲**国服反作弊绝对安全边界**的前提下，围绕**「免打字极速输入、官方数据+胜率+攻略三引擎融合、50ms 瞬时首屏与分桶缓存」**进行系统化升级，并采用纯本地高隐私部署（本地 FastAPI + Docker PostgreSQL 16 & Qdrant + 本地 RTX 5060 GPU）。
+
+### 9.1 国服反作弊合规与 100% 物理级零风控边界
+针对国服《英雄联盟》同时启用的 **Riot Vanguard + 腾讯 ACE** 内核级反作弊机制，系统严格遵守以下安全红绿灯：
+- **🟢 绝对绿灯（允许且推荐）**：
+  - 仅以**只读（GET）**方式调用拳头官方局内开放接口 `https://127.0.0.1:2999/liveclientdata/allgamedata` 及只读 LCU 选人接口，实时获取我方英雄、敌我 10 人阵容与所有人当前已购装备；
+  - 网页端通过标准浏览器事件 `Ctrl+V` 接收用户使用 Windows 原生截图工具截取的剪贴板图片并交由本地 `RapidOCR` 识别；
+  - 网页端内置海克斯拼音首字母 / 银·金·彩颜色宫格 3 秒极速点选器，支持 Chrome/Edge 原生 `Document Picture-in-Picture` 画中画置顶小窗及局域网手机/平板战术副屏查看。
+- **🔴 绝对红线（严禁实现）**：
+  - 严禁读取游戏进程内存、DLL 注入、Hook DirectX；
+  - 严禁挂载 Windows 全局底层键盘钩子（`WH_KEYBOARD_LL`）或后台高频持续截屏扫图；
+  - 严禁自绘透明鼠标穿透置顶窗口（Overlay）覆盖在游戏主画面正上方；
+  - 严禁调用 LCU 写接口或任何模拟键鼠自动点击操作。
+
+### 9.2 三引擎融合数据底座与数据源规范
+为了彻底解决纯社区攻略 RAG“长尾冷门英雄无语料即兜底”与“版本迭代导致旧文章数值过时”的两大痛点，V2 在 PostgreSQL 16 中新增 4 张结构化表，构建 **官方字典 + 胜率梯度 + 攻略 RAG** 三引擎架构：
+
+| 引擎层 | PostgreSQL 核心表 | 核心数据源与同步机制 | 作用 |
+| :--- | :--- | :--- | :--- |
+| **引擎一：官方结构化字典** | `champions`、`items`、`augments` | 1. 腾讯国服官方静态 CDN（`game.gtimg.cn` `hero_list.js` / `items.js`）<br>2. ARAM Mayhem 简体中文全量索引（`arammayhem.com/search-index/zh-cn.json`，含 298 个海克斯精确数值、稀有度与 9 套套装羁绊）<br>3. CommunityDragon 客户端 `zh_cn` 解包包交叉校验<br>4. 内置 `data/dictionary_snapshot/latest_dictionary.json` 离线快照 + `pypinyin` 自动生成全拼/首字母 | 提供零幻觉的官方精确数值、稀有度与拼音检索，支持工作台手动覆写保护（`is_custom_override`） |
+| **引擎二：英雄×海克斯胜率梯度** | `hero_augment_stats` | 1. 同步 415+ 英雄×海克斯专属 `S+/S/A/B/C` 协同与避坑短评（含 `C` 级陷阱警告）<br>2. 工作台支持 **CSV / JSON 批量导入**第三方统计站胜率与梯度数据 | 提供硬胜率与梯度排序依据，冷门英雄无攻略文章时仍可输出有据建议 |
+| **引擎三：实体/版本感知攻略 RAG** | `documents` (`patch_version`)、`parent_chunks` / `child_chunks` + Qdrant `hextech_children` | 保持阶段一静态 URL 提取落盘 + 阶段二多格式本地上传；入库时对照引擎一词典自动打标 `hero_tags`、`augment_tags` 与 `patch_version` | 提供深度黑科技联动、装备路线取舍与实战对局思路 |
+
+### 9.3 分块自动实体打标、版本提权与三路融合检索机制
+1. **入库自动打标**：文档上传/归档入库时支持填写 `patch_version`（同时自动解析 Frontmatter）；`EntityTagger` 结合全量 `champions`（含中英文名、称号、俗称别名）与 `augments` 词典自动提取每个父块与子块的 `hero_tags`、`augment_tags`，同时写入 PG `metadata` 与 Qdrant Payload（并建立 `KEYWORD` 索引）。
+2. **实体增强 RRF 混合召回**：`analyze_query` 在 `< 1ms` 内提取提问涉及的英雄与海克斯 ID；Qdrant `hybrid_search_children` 除全局 `dense` + `sparse` 召回外，当检测到明确实体时自动追加一路 `hero_tags / augment_tags` 匹配 `Prefetch` 参与 RRF 融合，既显著提升目标英雄/海克斯段落排序，又不误杀通用机制攻略。
+3. **版本新鲜度微调与三路融合生成**：
+   - `rerank_parents` 在本地 Cross-Encoder 原始得分基础上施加有界实体命中加权与新版本优先微调（保留 `raw_rerank_score` 与 `bonus_score` 全量写入 Trace）；
+   - 生成阶段将 **「① 官方结构化字典精确数值 + ② 英雄×海克斯梯度/胜率/避坑短评 + ③ Qdrant 高分社区攻略证据」** 三路拼装注入 Prompt；当知识库暂缺某冷门英雄文章但命中了官方海克斯词典与梯度时，路由至 `structured_grounded` 输出严谨的有据分析，而完全无关提问仍保持 `fallback_no_evidence` 防幻觉兜底。
+
+### 9.4 V2 四阶段分步实施路线图
+- **V2 阶段一（本次落地）：三引擎结构化数据底座 + 官方/统计数据同步 + 分块自动打标与三路融合问答**
+  - 完成 PG 4 张新表及无损自动建列升级、`DictionarySyncService`（一键在线同步 + 本地全量快照 + CSV/JSON 胜率导入 + 手动覆写保护）、`EntityTagger` 自动打标、Qdrant 实体增强 RRF 检索、三路融合 Prompt 与工作台 **Tab 5（三引擎字典与胜率库）**。
+- **V2 阶段二：三级响应加速 + 快慢双模型路由 + 阵容特征分桶双层缓存**
+  - SSE 50ms 首屏直推「3 张候选海克斯胜率梯度+官方数值对比卡」；结构化提问跳过 `analyze_query` 大模型改写；`.env` 支持 `LLM_FAST_MODEL` / `LLM_MODEL` 快慢双模型分层；落地「内存 LRU + PG `answer_cache`」阵容特征分桶缓存与知识库变更自动失效。
+- **V2 阶段三：3 秒零打字极速点选器 + 网页 `Ctrl+V` 截图 OCR + 本局已选记忆**
+  - 前端上线 3 卡槽海克斯拼音首字母/银·金·彩颜色宫格极速点选器、剪贴板粘贴截图 OCR 自动填槽与本局已选海克斯 Combo 状态栏。
+- **V2 阶段四：局内 `2999` 实时阵容出装同步 + 画中画置顶窗 & 手机战术副屏**
+  - 后端对接只读 `https://127.0.0.1:2999/liveclientdata/allgamedata` 实时读取 10 人阵容与出装自动归类敌方阵容画像；前端支持 `Document Picture-in-Picture` 置顶迷你小窗与移动端局域网战术副屏。

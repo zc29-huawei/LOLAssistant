@@ -26,8 +26,9 @@ export function ChunkTreeModal({ doc, onClose }: ChunkTreeModalProps) {
               文档血缘与父子切分明细 · {doc.title}
             </h3>
             <p className="mt-1 text-xs text-slate-400">
-              文件：{doc.filename} · 清洗：{doc.raw_char_count} → {doc.cleaned_char_count} 字 ·
-              父块 {doc.parent_count} 个 / 子块 {doc.child_count} 个
+              文件：{doc.filename}
+              {doc.patch_version ? ` · 版本：${doc.patch_version}` : ''} · 清洗：{doc.raw_char_count} →{' '}
+              {doc.cleaned_char_count} 字 · 父块 {doc.parent_count} 个 / 子块 {doc.child_count} 个
             </p>
           </div>
           <button
@@ -102,6 +103,16 @@ export function ChunkTreeModal({ doc, onClose }: ChunkTreeModalProps) {
                           Parent #{parent.chunk_index}
                         </span>
                         <span className="font-medium text-slate-100">{parent.section_path}</span>
+                        {parent.hero_tags && parent.hero_tags.length > 0 && (
+                          <span className="rounded bg-cyan-500/15 px-1.5 py-0.5 text-[10px] text-cyan-300">
+                            英雄:{parent.hero_tags.slice(0, 3).join(',')}
+                          </span>
+                        )}
+                        {parent.augment_tags && parent.augment_tags.length > 0 && (
+                          <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] text-amber-300">
+                            海克斯:{parent.augment_tags.length}
+                          </span>
+                        )}
                       </div>
                       <span className="text-xs text-slate-400">
                         {parent.char_count} 字 · {parent.child_chunks.length} 个子块

@@ -25,21 +25,26 @@ class IngestServerFileRequest(BaseModel):
     child_chunk_size: int = 200
     child_chunk_overlap: int = 30
     force_overwrite: bool = False
+    patch_version: str | None = None
 
 
 def _serialize_document_summary(doc: Document) -> dict:
+    cfg = doc.chunk_config or {}
     return {
         "id": doc.id,
         "filename": doc.filename,
-        "title": (doc.chunk_config or {}).get("title") or doc.filename,
+        "title": cfg.get("title") or doc.filename,
         "file_ext": doc.file_ext,
         "file_hash": doc.file_hash,
         "source_url": doc.source_url,
+        "patch_version": doc.patch_version or cfg.get("patch_version"),
+        "hero_tags": cfg.get("hero_tags") or [],
+        "augment_tags": cfg.get("augment_tags") or [],
         "raw_file_path": doc.raw_file_path,
         "cleaned_md_path": doc.cleaned_md_path,
         "raw_char_count": doc.raw_char_count,
         "cleaned_char_count": doc.cleaned_char_count,
-        "chunk_config": doc.chunk_config,
+        "chunk_config": cfg,
         "parent_count": doc.parent_count,
         "child_count": doc.child_count,
         "status": doc.status,
@@ -54,6 +59,7 @@ def _run_ingest_bytes(
     file_bytes: bytes,
     params: ChunkParams,
     force_overwrite: bool,
+    patch_version: str | None = None,
 ) -> dict:
     with services.session_factory() as db:
         doc = services.indexer.ingest_bytes(
@@ -62,6 +68,7 @@ def _run_ingest_bytes(
             file_bytes=file_bytes,
             chunk_params=params,
             force_overwrite=force_overwrite,
+            patch_version=patch_version,
         )
         return _serialize_document_summary(doc)
 
@@ -75,6 +82,7 @@ async def upload_document(
     child_chunk_size: int = Form(200),
     child_chunk_overlap: int = Form(30),
     force_overwrite: bool = Form(False),
+    patch_version: str = Form(""),
 ):
     services: AppServices = request.app.state.services
     max_bytes = services.settings.max_upload_size_bytes
@@ -120,6 +128,7 @@ async def upload_document(
             file_bytes,
             params,
             force_overwrite,
+            patch_version.strip() or None,
         )
     except DuplicateDocumentError as exc:
         logger.warning("[Documents] 重复文档拦截 (%s): %s", file.filename, exc)
@@ -174,6 +183,7 @@ def ingest_server_file(payload: IngestServerFileRequest, request: Request):
                 file_bytes=path.read_bytes(),
                 chunk_params=params,
                 force_overwrite=payload.force_overwrite,
+                patch_version=payload.patch_version,
             )
             return _serialize_document_summary(doc)
         except DuplicateDocumentError as exc:
@@ -216,6 +226,9 @@ def get_document_detail(doc_id: str, request: Request):
                 "section_path": p.section_path,
                 "content": p.content,
                 "char_count": p.char_count,
+                "patch_version": (p.metadata_ or {}).get("patch_version"),
+                "hero_tags": (p.metadata_ or {}).get("hero_tags") or [],
+                "augment_tags": (p.metadata_ or {}).get("augment_tags") or [],
                 "child_chunks": [
                     {
                         "id": c.id,

@@ -28,6 +28,12 @@ export function routeBadge(routeDecision: string) {
       cls: 'bg-amber-500/15 text-amber-300 border-amber-500/40',
     }
   }
+  if (routeDecision === 'structured_grounded') {
+    return {
+      label: '官方字典+梯度有据回答',
+      cls: 'bg-indigo-500/15 text-indigo-300 border-indigo-500/40',
+    }
+  }
   if (routeDecision === 'retried_and_answered') {
     return {
       label: '自动改写重试后命中回答',
@@ -87,6 +93,34 @@ export function TracePanel({ trace, routeDecision, totalLatencyMs, traceId }: Tr
         </div>
         {traceId && (
           <div className="mt-1.5 font-mono text-[11px] text-slate-500">Trace ID: {traceId}</div>
+        )}
+        {((trace.structured_facts?.champions?.length ?? 0) > 0 ||
+          (trace.structured_facts?.augments?.length ?? 0) > 0) && (
+          <div className="mt-2.5 flex flex-wrap items-center gap-1.5 border-t border-slate-800/80 pt-2.5 text-[11px]">
+            <span className="text-slate-500">三引擎实体命中：</span>
+            {trace.structured_facts?.champions?.map((c) => (
+              <span
+                key={c.id}
+                className="rounded border border-cyan-500/30 bg-cyan-500/10 px-1.5 py-0.5 text-cyan-200"
+              >
+                {c.name_zh}
+                {c.aram_tier ? ` (${c.aram_tier})` : ''}
+              </span>
+            ))}
+            {trace.structured_facts?.augments?.map((a) => (
+              <span
+                key={a.id}
+                className="rounded border border-amber-500/30 bg-amber-500/10 px-1.5 py-0.5 text-amber-200"
+              >
+                {a.name_zh}
+              </span>
+            ))}
+            {(trace.structured_facts?.stats?.length ?? 0) > 0 && (
+              <span className="rounded border border-indigo-500/30 bg-indigo-500/10 px-1.5 py-0.5 text-indigo-200">
+                命中 {trace.structured_facts?.stats?.length} 条梯度点评
+              </span>
+            )}
+          </div>
         )}
       </div>
 
@@ -228,6 +262,20 @@ export function TracePanel({ trace, routeDecision, totalLatencyMs, traceId }: Tr
                         <div className="mt-1 font-medium text-slate-100">
                           《{p.doc_title}》 · <span className="text-cyan-300">{p.section_path}</span>
                         </div>
+                        {(p.patch_version || (p.hero_tags?.length ?? 0) > 0 || (p.augment_tags?.length ?? 0) > 0) && (
+                          <div className="mt-1 flex flex-wrap gap-1 text-[10px]">
+                            {p.patch_version && (
+                              <span className="rounded bg-indigo-500/20 px-1.5 py-0.5 font-mono text-indigo-200">
+                                Patch {p.patch_version}
+                              </span>
+                            )}
+                            {p.bonus_score !== undefined && p.bonus_score !== 0 && (
+                              <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 font-mono text-emerald-300">
+                                实体/版本加权 {p.bonus_score > 0 ? `+${p.bonus_score.toFixed(2)}` : p.bonus_score.toFixed(2)}
+                              </span>
+                            )}
+                          </div>
+                        )}
                       </div>
                       <div className="text-right">
                         <div className="font-mono text-sm font-bold text-amber-300">

@@ -8,6 +8,11 @@ export interface HealthStatus {
     points_count?: number
     error?: string
   }
+  dictionary?: {
+    champions: number
+    augments: number
+    stats: number
+  }
   models: {
     embedding_model: string
     reranker_model: string
@@ -35,6 +40,9 @@ export interface DocumentSummary {
   file_ext: string
   file_hash: string
   source_url?: string | null
+  patch_version?: string | null
+  hero_tags?: string[]
+  augment_tags?: string[]
   raw_file_path: string
   cleaned_md_path: string
   raw_char_count: number
@@ -61,6 +69,9 @@ export interface ParentChunkItem {
   section_path: string
   content: string
   char_count: number
+  patch_version?: string | null
+  hero_tags?: string[]
+  augment_tags?: string[]
   child_chunks: ChildChunkItem[]
 }
 
@@ -96,6 +107,9 @@ export interface RerankedParentTrace {
   doc_title: string
   filename: string
   source_url?: string | null
+  patch_version?: string | null
+  hero_tags?: string[]
+  augment_tags?: string[]
   section_path: string
   content: string
   char_count: number
@@ -104,6 +118,8 @@ export interface RerankedParentTrace {
   rank_delta: number
   hit_children_count: number
   best_child_rrf_score: number
+  raw_rerank_score?: number
+  bonus_score?: number
   rerank_score: number
   passed_threshold: boolean
   hit_children: Array<{ child_id: string; rrf_score: number; raw_content: string }>
@@ -121,6 +137,34 @@ export interface CitationItem {
   snippet: string
 }
 
+export interface StructuredFactsPayload {
+  champions?: Array<{
+    id: string
+    name_zh: string
+    title_zh?: string
+    roles?: string[]
+    aram_tier?: string | null
+    aram_win_rate?: number | null
+  }>
+  augments?: Array<{
+    id: string
+    name_zh: string
+    name_en?: string
+    rarity: string
+    description_zh: string
+    tags?: string[]
+  }>
+  stats?: Array<{
+    champion_id: string
+    champion_name: string
+    augment_id: string
+    augment_name: string
+    tier: string
+    win_rate?: number | null
+    synergy_note?: string
+  }>
+}
+
 export interface TracePayload {
   rewritten_queries: RewrittenQueryItem[]
   retrieved_children: RetrievedChildTrace[]
@@ -128,6 +172,51 @@ export interface TracePayload {
   reranked_parents: RerankedParentTrace[]
   node_timings_ms: Record<string, number>
   rerank_threshold: number
+  detected_heroes?: string[]
+  detected_augments?: string[]
+  structured_facts?: StructuredFactsPayload
+}
+
+export interface DictionarySummary {
+  champions: number
+  items: number
+  augments: number
+  augments_by_rarity: { silver: number; gold: number; prismatic: number }
+  custom_overrides: number
+  stats: number
+  patch_version: string | null
+  snapshot_exists: boolean
+}
+
+export interface AugmentItem {
+  id: string
+  api_name?: string | null
+  name_zh: string
+  name_en: string
+  rarity: 'silver' | 'gold' | 'prismatic' | string
+  description_zh: string
+  tags: string[]
+  aliases: string[]
+  pinyin_full: string
+  pinyin_initials: string
+  icon_url?: string | null
+  patch_version?: string | null
+  is_custom_override: boolean
+}
+
+export interface HeroAugmentStatItem {
+  id: string
+  champion_id: string
+  champion_name: string
+  augment_id: string
+  augment_name: string
+  augment_rarity?: string | null
+  tier: string
+  win_rate?: number | null
+  pick_rate?: number | null
+  synergy_note: string
+  source: string
+  patch_version?: string | null
 }
 
 export type AnswerMode = 'fast' | 'detailed'
@@ -211,6 +300,7 @@ export const api = {
     child_chunk_size: number
     child_chunk_overlap: number
     force_overwrite: boolean
+    patch_version?: string | null
   }) =>
     requestJson<DocumentSummary>('/api/documents/ingest-server-file', {
       method: 'POST',
@@ -324,4 +414,64 @@ export const api = {
 
   getTraceDetail: (traceId: string) =>
     requestJson<TraceDetailResponse>(`/api/traces/${encodeURIComponent(traceId)}`),
+
+  getDictionarySummary: () => requestJson<DictionarySummary>('/api/dictionary/summary'),
+
+  syncDictionary: (overwriteCustom = false) =>
+    requestJson<{
+      patch_version: string
+      counts: { champions: number; items: number; augments: number; stats: number }
+      sources: Record<string, string>
+    }>('/api/dictionary/sync', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ overwrite_custom: overwriteCustom }),
+    }),
+
+  listAugments: (params?: { q?: string; rarity?: string; limit?: number }) => {
+    const sp = new URLSearchParams()
+    if (params?.q) sp.set('q', params.q)
+    if (params?.rarity) sp.set('rarity', params.rarity)
+    if (params?.limit) sp.set('limit', String(params.limit))
+    const qs = sp.toString() ? `?${sp.toString()}` : ''
+    return requestJson<{ total: number; augments: AugmentItem[] }>(`/api/dictionary/augments${qs}`)
+  },
+
+  upsertAugment: (payload: {
+    id?: string
+    name_zh: string
+    name_en?: string
+    rarity: 'silver' | 'gold' | 'prismatic'
+    description_zh: string
+    tags?: string[]
+    aliases?: string[]
+    patch_version?: string
+  }) =>
+    requestJson<AugmentItem>('/api/dictionary/augments', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+
+  listHeroAugmentStats: (params?: { champion?: string; augment?: string; tier?: string; limit?: number }) => {
+    const sp = new URLSearchParams()
+    if (params?.champion) sp.set('champion', params.champion)
+    if (params?.augment) sp.set('augment', params.augment)
+    if (params?.tier) sp.set('tier', params.tier)
+    if (params?.limit) sp.set('limit', String(params.limit))
+    const qs = sp.toString() ? `?${sp.toString()}` : ''
+    return requestJson<{ total: number; stats: HeroAugmentStatItem[] }>(`/api/dictionary/stats${qs}`)
+  },
+
+  importHeroAugmentStats: (payload: {
+    format: 'csv' | 'json'
+    csv_text?: string
+    records?: Array<Record<string, unknown>>
+    patch_version?: string
+  }) =>
+    requestJson<{ imported: number; skipped: number; total_stats: number }>('/api/dictionary/stats/import', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
 }

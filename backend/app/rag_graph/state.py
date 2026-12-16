@@ -13,6 +13,9 @@ class RAGGraphState(TypedDict, total=False):
     rewritten_queries: list[dict[str, Any]]
     retry_count: int
     retry_query_unchanged: bool
+    detected_heroes: list[str]
+    detected_augments: list[str]
+    structured_facts: dict[str, Any]
 
     # Retrieval & parent hydration
     retrieved_children: list[dict[str, Any]]
@@ -23,7 +26,7 @@ class RAGGraphState(TypedDict, total=False):
     reranked_parents: list[dict[str, Any]]
     selected_parents: list[dict[str, Any]]
     route_decision: Literal[
-        "answered", "retried_and_answered", "fallback_no_evidence"
+        "answered", "retried_and_answered", "structured_grounded", "fallback_no_evidence"
     ]
 
     # Output & engineering observability

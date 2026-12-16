@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import {
   Activity,
+  BookMarked,
   Database,
   Download,
   Eye,
@@ -19,10 +20,11 @@ import {
   type TraceListItem,
 } from '../api/client'
 import { ChunkTreeModal } from '../components/ChunkTreeModal'
+import { DictionaryPanel } from '../components/DictionaryPanel'
 import { MarkdownContent } from '../components/MarkdownContent'
 import { TracePanel, routeBadge } from '../components/TracePanel'
 
-type TabKey = 'extract' | 'upload' | 'docs' | 'traces'
+type TabKey = 'extract' | 'upload' | 'docs' | 'traces' | 'dictionary'
 
 interface WorkbenchPageProps {
   onKnowledgeChange?: () => void
@@ -49,6 +51,7 @@ export function WorkbenchPage({ onKnowledgeChange }: WorkbenchPageProps) {
   const [parentOverlap, setParentOverlap] = useState(100)
   const [childSize, setChildSize] = useState(200)
   const [childOverlap, setChildOverlap] = useState(30)
+  const [patchVersion, setPatchVersion] = useState('')
   const [forceOverwrite, setForceOverwrite] = useState(false)
   const [uploading, setUploading] = useState(false)
 
@@ -142,6 +145,7 @@ export function WorkbenchPage({ onKnowledgeChange }: WorkbenchPageProps) {
         child_chunk_size: childSize,
         child_chunk_overlap: childOverlap,
         force_overwrite: forceOverwrite,
+        patch_version: patchVersion.trim() || undefined,
       })
       showNotice(
         'ok',
@@ -169,6 +173,9 @@ export function WorkbenchPage({ onKnowledgeChange }: WorkbenchPageProps) {
       fd.append('child_chunk_size', String(childSize))
       fd.append('child_chunk_overlap', String(childOverlap))
       fd.append('force_overwrite', String(forceOverwrite))
+      if (patchVersion.trim()) {
+        fd.append('patch_version', patchVersion.trim())
+      }
 
       const doc = await api.uploadDocument(fd)
       showNotice(
@@ -224,6 +231,7 @@ export function WorkbenchPage({ onKnowledgeChange }: WorkbenchPageProps) {
     { key: 'upload', label: '2. 本地多格式上传入库', icon: FileUp },
     { key: 'docs', label: `3. 文档血缘与父子块 (${documents.length})`, icon: Database },
     { key: 'traces', label: `4. 历史问答 Trace 回放 (${traces.length})`, icon: Activity },
+    { key: 'dictionary', label: '5. 三引擎字典与胜率库', icon: BookMarked },
   ]
 
   return (
@@ -520,8 +528,19 @@ export function WorkbenchPage({ onKnowledgeChange }: WorkbenchPageProps) {
                   />
                 </label>
               </div>
+              <label className="block space-y-1">
+                <span className="text-slate-400">适用游戏版本号 Patch（可选，如 26.24，用于新版本优先提权）</span>
+                <input
+                  type="text"
+                  value={patchVersion}
+                  onChange={(e) => setPatchVersion(e.target.value)}
+                  placeholder="留空则自动读取 Frontmatter"
+                  className="w-full rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-slate-100 placeholder-slate-500"
+                />
+              </label>
               <p className="text-[11px] text-slate-500">
-                子块向量化时将自动注入 <code className="text-cyan-300">[文档标题 | 章节路径]</code> 前缀，防止脱离标题后丢失英雄/海克斯主语。
+                入库时将自动对照三引擎词典为父子块打上 <code className="text-cyan-300">hero_tags / augment_tags</code>，并注入{' '}
+                <code className="text-cyan-300">[文档标题 | 章节路径]</code> 前缀。
               </p>
             </div>
           </div>
@@ -579,6 +598,25 @@ export function WorkbenchPage({ onKnowledgeChange }: WorkbenchPageProps) {
                       <td className="py-3 pr-4">
                         <div className="font-medium text-slate-100">{doc.title}</div>
                         <div className="font-mono text-[11px] text-slate-500">{doc.filename}</div>
+                        {(doc.patch_version || (doc.hero_tags?.length ?? 0) > 0 || (doc.augment_tags?.length ?? 0) > 0) && (
+                          <div className="mt-1 flex flex-wrap gap-1 text-[10px]">
+                            {doc.patch_version && (
+                              <span className="rounded bg-indigo-500/20 px-1.5 py-0.5 font-mono text-indigo-200">
+                                Patch {doc.patch_version}
+                              </span>
+                            )}
+                            {(doc.hero_tags?.length ?? 0) > 0 && (
+                              <span className="rounded bg-cyan-500/15 px-1.5 py-0.5 text-cyan-300">
+                                英雄×{doc.hero_tags?.length}
+                              </span>
+                            )}
+                            {(doc.augment_tags?.length ?? 0) > 0 && (
+                              <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-amber-300">
+                                海克斯×{doc.augment_tags?.length}
+                              </span>
+                            )}
+                          </div>
+                        )}
                         {doc.source_url && (
                           <div className="max-w-xs truncate text-[11px] text-cyan-400/80">
                             {doc.source_url}
@@ -712,6 +750,11 @@ export function WorkbenchPage({ onKnowledgeChange }: WorkbenchPageProps) {
             )}
           </div>
         </div>
+      )}
+
+      {/* TAB 5: Three-Engine Dictionary & Hero-Augment Stats */}
+      {tab === 'dictionary' && (
+        <DictionaryPanel onNotice={showNotice} onDictionaryChange={onKnowledgeChange} />
       )}
 
       {detailDoc && <ChunkTreeModal doc={detailDoc} onClose={() => setDetailDoc(null)} />}

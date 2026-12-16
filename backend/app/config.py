@@ -74,6 +74,10 @@ class Settings(BaseSettings):
         return self.data_dir / "cleaned"
 
     @property
+    def dictionary_snapshot_dir(self) -> Path:
+        return self.data_dir / "dictionary_snapshot"
+
+    @property
     def resolved_qdrant_local_path(self) -> Path:
         p = Path(self.qdrant_local_path)
         return p if p.is_absolute() else (self.project_root / p).resolve()
@@ -84,6 +88,7 @@ class Settings(BaseSettings):
             self.extracted_urls_dir,
             self.uploads_dir,
             self.cleaned_dir,
+            self.dictionary_snapshot_dir,
         ):
             path.mkdir(parents=True, exist_ok=True)
 

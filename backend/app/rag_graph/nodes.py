@@ -9,8 +9,17 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.config import Settings
-from app.db.models import ChildChunk, Document, ParentChunk, QueryTrace
+from app.db.models import (
+    Augment,
+    Champion,
+    ChildChunk,
+    Document,
+    HeroAugmentStat,
+    ParentChunk,
+    QueryTrace,
+)
 from app.db.qdrant_store import QdrantStore
+from app.dictionary.entity_tagger import EntityTagger, parse_patch_tuple
 from app.models.bge_embedder import EmbedderProtocol
 from app.models.bge_reranker import RerankerProtocol
 from app.models.llm_client import LLMClientProtocol
@@ -50,6 +59,7 @@ class RAGGraphNodes:
         reranker: RerankerProtocol,
         llm_client: LLMClientProtocol,
         settings: Settings,
+        entity_tagger: EntityTagger | None = None,
     ):
         self.session_factory = session_factory
         self.qdrant_store = qdrant_store
@@ -57,6 +67,119 @@ class RAGGraphNodes:
         self.reranker = reranker
         self.llm_client = llm_client
         self.settings = settings
+        self.entity_tagger = entity_tagger or EntityTagger()
+
+    def _lookup_structured_facts(
+        self,
+        db: Session,
+        hero_ids: list[str],
+        augment_ids: list[str],
+    ) -> dict[str, Any]:
+        champions_info: list[dict[str, Any]] = []
+        augments_info: list[dict[str, Any]] = []
+        stats_info: list[dict[str, Any]] = []
+
+        champ_map: dict[str, Champion] = {}
+        if hero_ids:
+            champ_rows = db.scalars(select(Champion).where(Champion.id.in_(hero_ids))).all()
+            champ_map = {c.id: c for c in champ_rows}
+            for cid in hero_ids:
+                c = champ_map.get(cid)
+                if not c:
+                    continue
+                champions_info.append(
+                    {
+                        "id": c.id,
+                        "name_zh": c.name_zh,
+                        "title_zh": c.title_zh,
+                        "roles": c.roles or [],
+                        "aram_tier": c.aram_tier,
+                        "aram_win_rate": c.aram_win_rate,
+                        "patch_version": c.patch_version,
+                    }
+                )
+
+        aug_map: dict[str, Augment] = {}
+        if augment_ids:
+            aug_rows = db.scalars(select(Augment).where(Augment.id.in_(augment_ids))).all()
+            aug_map = {a.id: a for a in aug_rows}
+            for aid in augment_ids:
+                a = aug_map.get(aid)
+                if not a:
+                    continue
+                augments_info.append(
+                    {
+                        "id": a.id,
+                        "name_zh": a.name_zh,
+                        "name_en": a.name_en,
+                        "rarity": a.rarity,
+                        "description_zh": a.description_zh,
+                        "tags": a.tags or [],
+                        "patch_version": a.patch_version,
+                    }
+                )
+
+        # Fetch Hero x Augment stats matching detected heroes/augments
+        stat_rows: list[HeroAugmentStat] = []
+        if hero_ids and augment_ids:
+            stat_rows = list(
+                db.scalars(
+                    select(HeroAugmentStat).where(
+                        HeroAugmentStat.champion_id.in_([*hero_ids, "*"]),
+                        HeroAugmentStat.augment_id.in_(augment_ids),
+                    )
+                ).all()
+            )
+        elif hero_ids:
+            stat_rows = list(
+                db.scalars(
+                    select(HeroAugmentStat)
+                    .where(HeroAugmentStat.champion_id.in_(hero_ids))
+                    .limit(12)
+                ).all()
+            )
+        elif augment_ids:
+            stat_rows = list(
+                db.scalars(
+                    select(HeroAugmentStat)
+                    .where(
+                        HeroAugmentStat.champion_id == "*",
+                        HeroAugmentStat.augment_id.in_(augment_ids),
+                    )
+                    .limit(12)
+                ).all()
+            )
+
+        if stat_rows:
+            missing_aug_ids = [s.augment_id for s in stat_rows if s.augment_id not in aug_map]
+            if missing_aug_ids:
+                for a in db.scalars(select(Augment).where(Augment.id.in_(missing_aug_ids))).all():
+                    aug_map[a.id] = a
+            # Prefer exact hero match before wildcard '*'
+            stat_rows.sort(key=lambda r: (0 if r.champion_id != "*" else 1, r.tier))
+            for s in stat_rows:
+                c = champ_map.get(s.champion_id)
+                a = aug_map.get(s.augment_id)
+                stats_info.append(
+                    {
+                        "champion_id": s.champion_id,
+                        "champion_name": c.name_zh if c else ("全英雄通用" if s.champion_id == "*" else s.champion_id),
+                        "augment_id": s.augment_id,
+                        "augment_name": a.name_zh if a else s.augment_id,
+                        "tier": s.tier,
+                        "win_rate": s.win_rate,
+                        "pick_rate": s.pick_rate,
+                        "synergy_note": s.synergy_note,
+                        "source": s.source,
+                        "patch_version": s.patch_version,
+                    }
+                )
+
+        return {
+            "champions": champions_info,
+            "augments": augments_info,
+            "stats": stats_info,
+        }
 
     def analyze_query(self, state: RAGGraphState) -> dict[str, Any]:
         t0 = time.perf_counter()
@@ -80,11 +203,20 @@ class RAGGraphNodes:
             except Exception as exc:
                 logger.exception("[RAG][analyze_query] LLM 改写失败，降级使用规则别名扩展: %s", exc)
 
+        with self.session_factory() as db:
+            detected_heroes, detected_augments = self.entity_tagger.extract_entities(
+                db, f"{user_query} {expanded_query}"
+            )
+            structured_facts = self._lookup_structured_facts(db, detected_heroes, detected_augments)
+
         elapsed_ms = int((time.perf_counter() - t0) * 1000)
         logger.info(
-            "[RAG][analyze_query] 完成 (%dms) | method=%s | search_query=%s",
+            "[RAG][analyze_query] 完成 (%dms) | method=%s | heroes=%s | augments=%s | stats=%d | search_query=%s",
             elapsed_ms,
             method,
+            detected_heroes,
+            detected_augments,
+            len(structured_facts.get("stats") or []),
             final_search_query,
         )
         timings = dict(state.get("node_timings_ms") or {})
@@ -93,6 +225,9 @@ class RAGGraphNodes:
         return {
             "search_query": final_search_query,
             "retry_count": 0,
+            "detected_heroes": detected_heroes,
+            "detected_augments": detected_augments,
+            "structured_facts": structured_facts,
             "rewritten_queries": [
                 {
                     "attempt": 1,
@@ -121,6 +256,8 @@ class RAGGraphNodes:
             sparse_indices=encoded.sparse_indices,
             sparse_values=encoded.sparse_values,
             top_k=self.settings.retrieve_child_top_k,
+            hero_ids=state.get("detected_heroes") or None,
+            augment_ids=state.get("detected_augments") or None,
         )
 
         # Hydrate child raw/embedded snippets from PG (ready documents only)
@@ -212,6 +349,7 @@ class RAGGraphNodes:
                 parent_row, doc_row = row_map[pid]
                 hits_for_parent = parent_child_hits[pid]
                 doc_title = (doc_row.chunk_config or {}).get("title") or doc_row.filename
+                p_meta = parent_row.metadata_ or {}
                 recalled_parents.append(
                     {
                         "parent_id": parent_row.id,
@@ -219,6 +357,9 @@ class RAGGraphNodes:
                         "doc_title": doc_title,
                         "filename": doc_row.filename,
                         "source_url": doc_row.source_url,
+                        "patch_version": doc_row.patch_version or p_meta.get("patch_version"),
+                        "hero_tags": list(p_meta.get("hero_tags") or []),
+                        "augment_tags": list(p_meta.get("augment_tags") or []),
                         "section_path": parent_row.section_path,
                         "content": parent_row.content,
                         "char_count": parent_row.char_count,
@@ -267,15 +408,42 @@ class RAGGraphNodes:
                 for parent, score in zip(uncached_parents, new_scores):
                     score_cache[parent["parent_id"]] = float(score)
 
-            scored_pairs = [(p, score_cache[p["parent_id"]]) for p in recalled_parents]
-            scored_pairs.sort(key=lambda pair: pair[1], reverse=True)
+            detected_heroes_set = set(state.get("detected_heroes") or [])
+            detected_augs_set = set(state.get("detected_augments") or [])
+            patch_tuples = [
+                parse_patch_tuple(p.get("patch_version"))
+                for p in recalled_parents
+                if parse_patch_tuple(p.get("patch_version")) > (0, 0)
+            ]
+            max_patch = max(patch_tuples) if len(set(patch_tuples)) > 1 else (0, 0)
 
-            for post_rank, (parent, score) in enumerate(scored_pairs, start=1):
+            scored_triples: list[tuple[dict[str, Any], float, float, float]] = []
+            for p in recalled_parents:
+                raw_score = float(score_cache[p["parent_id"]])
+                bonus = 0.0
+                if detected_heroes_set and (set(p.get("hero_tags") or []) & detected_heroes_set):
+                    bonus += 0.04
+                if detected_augs_set and (set(p.get("augment_tags") or []) & detected_augs_set):
+                    bonus += 0.03
+                if max_patch > (0, 0):
+                    p_tuple = parse_patch_tuple(p.get("patch_version"))
+                    if p_tuple == max_patch:
+                        bonus += 0.02
+                    elif p_tuple > (0, 0) and p_tuple < max_patch:
+                        bonus -= 0.03
+                effective_score = min(1.0, max(0.0, raw_score + bonus))
+                scored_triples.append((p, effective_score, raw_score, bonus))
+
+            scored_triples.sort(key=lambda item: item[1], reverse=True)
+
+            for post_rank, (parent, eff_score, raw_score, bonus) in enumerate(scored_triples, start=1):
                 entry = dict(parent)
-                entry["rerank_score"] = round(float(score), 4)
+                entry["raw_rerank_score"] = round(raw_score, 4)
+                entry["bonus_score"] = round(bonus, 4)
+                entry["rerank_score"] = round(eff_score, 4)
                 entry["post_rerank_rank"] = post_rank
                 entry["rank_delta"] = entry["pre_rerank_rank"] - post_rank
-                entry["passed_threshold"] = bool(score >= threshold)
+                entry["passed_threshold"] = bool(eff_score >= threshold)
                 reranked.append(entry)
 
         selected = [p for p in reranked if p["passed_threshold"]][:top_k]
@@ -309,11 +477,18 @@ class RAGGraphNodes:
     def route_after_rerank(self, state: RAGGraphState) -> str:
         selected = state.get("selected_parents") or []
         if selected:
-            logger.info("[RAG][router] 路由 -> generate_advice (达标证据=%d)", len(selected))
+            logger.info("[RAG][router] 路由 -> generate_advice (达标攻略证据=%d)", len(selected))
             return "generate_advice"
         if state.get("retry_count", 0) < 1:
-            logger.warning("[RAG][router] 未命中达标证据，路由 -> rewrite_query (触发第 1 次改写重试)")
+            logger.warning("[RAG][router] 未命中达标攻略证据，路由 -> rewrite_query (触发第 1 次改写重试)")
             return "rewrite_query"
+        structured_augs = (state.get("structured_facts") or {}).get("augments") or []
+        if structured_augs:
+            logger.info(
+                "[RAG][router] 攻略库无强相关文档，但命中官方结构化海克斯词典 (%d) -> generate_advice (structured_grounded)",
+                len(structured_augs),
+            )
+            return "generate_advice"
         logger.warning("[RAG][router] 重试后仍无达标证据，路由 -> generate_fallback (防幻觉兜底)")
         return "generate_fallback"
 
@@ -370,11 +545,51 @@ class RAGGraphNodes:
 
     def route_after_rewrite(self, state: RAGGraphState) -> str:
         if state.get("retry_query_unchanged"):
+            structured_augs = (state.get("structured_facts") or {}).get("augments") or []
+            if structured_augs:
+                logger.info(
+                    "[RAG][router] 改写词未变化，直接采用官方结构化词典 (%d) -> generate_advice",
+                    len(structured_augs),
+                )
+                return "generate_advice"
             logger.warning(
                 "[RAG][router] 改写后检索词未变化，跳过重复检索与重排 -> generate_fallback"
             )
             return "generate_fallback"
         return "retrieve_children"
+
+    @staticmethod
+    def _format_structured_facts(structured_facts: dict[str, Any] | None) -> str:
+        if not structured_facts:
+            return ""
+        lines: list[str] = []
+        rarity_label = {"silver": "白银", "gold": "黄金", "prismatic": "棱彩"}
+        champs = structured_facts.get("champions") or []
+        if champs:
+            lines.append("#### 英雄基础画像")
+            for c in champs:
+                roles = "/".join(c.get("roles") or []) or "-"
+                wr = f"，大乱斗胜率 {c['aram_win_rate']}%" if c.get("aram_win_rate") is not None else ""
+                tier = f"（梯度 {c['aram_tier']}）" if c.get("aram_tier") else ""
+                lines.append(f"- **{c['name_zh']}**（{c.get('title_zh') or c['id']}）| 定位：{roles}{tier}{wr}")
+
+        augs = structured_facts.get("augments") or []
+        if augs:
+            lines.append("#### 官方海克斯强化精确数值 [官方字典]")
+            for a in augs:
+                rl = rarity_label.get(a.get("rarity", ""), a.get("rarity", ""))
+                tags = f" | 标签：{','.join(a['tags'])}" if a.get("tags") else ""
+                lines.append(f"- **{a['name_zh']}**（{rl}{tags}）：{a.get('description_zh') or '暂无官方数值描述'}")
+
+        stats = structured_facts.get("stats") or []
+        if stats:
+            lines.append("#### 英雄 × 海克斯胜率与协同梯度 [统计梯度]")
+            for s in stats:
+                wr = f" | 胜率 {s['win_rate']}%" if s.get("win_rate") is not None else ""
+                note = f" | 点评：{s['synergy_note']}" if s.get("synergy_note") else ""
+                lines.append(f"- {s['champion_name']} × **{s['augment_name']}**：梯度 **{s['tier']}**{wr}{note}")
+
+        return "\n".join(lines).strip()
 
     def prepare_advice_context(
         self, state: RAGGraphState
@@ -382,12 +597,14 @@ class RAGGraphNodes:
         user_query = state["user_query"]
         selected_parents = state.get("selected_parents") or []
         answer_mode = state.get("answer_mode") or "fast"
+        structured_block = self._format_structured_facts(state.get("structured_facts"))
 
         evidence_blocks: list[str] = []
         citations: list[dict[str, Any]] = []
         for idx, p in enumerate(selected_parents, start=1):
+            patch_str = f" | 版本：{p['patch_version']}" if p.get("patch_version") else ""
             evidence_blocks.append(
-                f"【证据 {idx}】来源文档：《{p['doc_title']}》 | 章节：{p['section_path']} | "
+                f"【证据 {idx}】来源文档：《{p['doc_title']}》 | 章节：{p['section_path']}{patch_str} | "
                 f"重排得分：{p['rerank_score']:.4f}\n{p['content']}"
             )
             citations.append(
@@ -404,8 +621,18 @@ class RAGGraphNodes:
                 }
             )
 
-        evidence_text = "\n\n---\n\n".join(evidence_blocks)
-        user_prompt = f"玩家问题：{user_query}\n\n【知识库参考证据】\n{evidence_text}"
+        sections: list[str] = [f"玩家问题：{user_query}"]
+        if structured_block:
+            sections.append(f"【一、官方结构化字典与统计梯度基准】\n{structured_block}")
+        if evidence_blocks:
+            evidence_text = "\n\n---\n\n".join(evidence_blocks)
+            sections.append(f"【二、知识库社区攻略参考证据】\n{evidence_text}")
+        else:
+            sections.append(
+                "【二、知识库社区攻略参考证据】\n（当前社区攻略库暂未收录该冷门组合的专题文章，请严格基于上方【官方结构化字典与统计梯度基准】给出客观机制分析，禁止编造未提及效果。）"
+            )
+        user_prompt = "\n\n".join(sections)
+
         if answer_mode == "detailed":
             system_prompt = ADVICE_DETAILED_SYSTEM_PROMPT
             max_tokens: int | None = None
@@ -413,9 +640,12 @@ class RAGGraphNodes:
             system_prompt = ADVICE_FAST_SYSTEM_PROMPT
             max_tokens = 900
 
-        route_decision = (
-            "retried_and_answered" if state.get("retry_count", 0) > 0 else "answered"
-        )
+        if not selected_parents:
+            route_decision = "structured_grounded"
+        elif state.get("retry_count", 0) > 0:
+            route_decision = "retried_and_answered"
+        else:
+            route_decision = "answered"
         return system_prompt, user_prompt, max_tokens, citations, route_decision
 
     @staticmethod

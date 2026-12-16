@@ -50,6 +50,9 @@ def _build_ask_response(
             "reranked_parents": result.get("reranked_parents") or [],
             "node_timings_ms": result.get("node_timings_ms") or {},
             "rerank_threshold": rerank_threshold,
+            "detected_heroes": result.get("detected_heroes") or [],
+            "detected_augments": result.get("detected_augments") or [],
+            "structured_facts": result.get("structured_facts") or {},
         },
     }
 
@@ -131,7 +134,8 @@ def ask_advisor_stream(payload: AskRequest, request: Request):
                     )
 
             selected = state.get("selected_parents") or []
-            if selected:
+            structured_augs = (state.get("structured_facts") or {}).get("augments") or []
+            if selected or structured_augs:
                 system_prompt, user_prompt, max_tokens, citations, route_decision = (
                     services.rag_nodes.prepare_advice_context(state)
                 )

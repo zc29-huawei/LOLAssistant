@@ -4,7 +4,18 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any
 
-from sqlalchemy import DateTime, ForeignKey, Index, Integer, JSON, String, Text
+from sqlalchemy import (
+    Boolean,
+    DateTime,
+    Float,
+    ForeignKey,
+    Index,
+    Integer,
+    JSON,
+    String,
+    Text,
+    UniqueConstraint,
+)
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
@@ -31,6 +42,7 @@ class Document(Base):
     file_ext: Mapped[str] = mapped_column(String(16), nullable=False)
     file_hash: Mapped[str] = mapped_column(String(64), nullable=False, unique=True, index=True)
     source_url: Mapped[str | None] = mapped_column(Text, nullable=True)
+    patch_version: Mapped[str | None] = mapped_column(String(32), nullable=True, index=True)
     raw_file_path: Mapped[str] = mapped_column(Text, nullable=False)
     cleaned_md_path: Mapped[str] = mapped_column(Text, nullable=False)
     cleaned_content: Mapped[str] = mapped_column(Text, nullable=False, default="")
@@ -131,3 +143,82 @@ class QueryTrace(Base):
 
 
 Index("ix_query_traces_created_at", QueryTrace.created_at.desc())
+
+
+class Champion(Base):
+    __tablename__ = "champions"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    hero_numeric_id: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    name_zh: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    title_zh: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    name_en: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    roles: Mapped[list[str]] = mapped_column(JsonType, nullable=False, default=list)
+    aliases: Mapped[list[str]] = mapped_column(JsonType, nullable=False, default=list)
+    pinyin_full: Mapped[str] = mapped_column(String(128), nullable=False, default="", index=True)
+    pinyin_initials: Mapped[str] = mapped_column(String(64), nullable=False, default="", index=True)
+    aram_tier: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    aram_win_rate: Mapped[float | None] = mapped_column(Float, nullable=True)
+    icon_url: Mapped[str | None] = mapped_column(Text, nullable=True)
+    patch_version: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow, onupdate=utcnow
+    )
+
+
+class GameItem(Base):
+    __tablename__ = "items"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    name_zh: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
+    name_en: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    price: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    plain_desc: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    tags: Mapped[list[str]] = mapped_column(JsonType, nullable=False, default=list)
+    keywords: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    pinyin_initials: Mapped[str] = mapped_column(String(64), nullable=False, default="", index=True)
+    icon_url: Mapped[str | None] = mapped_column(Text, nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow, onupdate=utcnow
+    )
+
+
+class Augment(Base):
+    __tablename__ = "augments"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    api_name: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    name_zh: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
+    name_en: Mapped[str] = mapped_column(String(128), nullable=False, default="")
+    rarity: Mapped[str] = mapped_column(String(16), nullable=False, default="silver", index=True)
+    description_zh: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    tags: Mapped[list[str]] = mapped_column(JsonType, nullable=False, default=list)
+    aliases: Mapped[list[str]] = mapped_column(JsonType, nullable=False, default=list)
+    pinyin_full: Mapped[str] = mapped_column(String(128), nullable=False, default="", index=True)
+    pinyin_initials: Mapped[str] = mapped_column(String(64), nullable=False, default="", index=True)
+    icon_url: Mapped[str | None] = mapped_column(Text, nullable=True)
+    patch_version: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    is_custom_override: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow, onupdate=utcnow
+    )
+
+
+class HeroAugmentStat(Base):
+    __tablename__ = "hero_augment_stats"
+    __table_args__ = (
+        UniqueConstraint("champion_id", "augment_id", name="uq_hero_augment_stat"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    champion_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    augment_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    tier: Mapped[str] = mapped_column(String(16), nullable=False, default="A")
+    win_rate: Mapped[float | None] = mapped_column(Float, nullable=True)
+    pick_rate: Mapped[float | None] = mapped_column(Float, nullable=True)
+    synergy_note: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    source: Mapped[str] = mapped_column(String(32), nullable=False, default="sync")
+    patch_version: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow, onupdate=utcnow
+    )

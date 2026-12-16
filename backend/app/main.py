@@ -8,18 +8,19 @@ from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
-from sqlalchemy import text
+from sqlalchemy import func, select, text
 from sqlalchemy.engine import make_url
 
 from app.api.chat import router as chat_router
 from app.api.deps import AppServices, create_services
+from app.api.dictionary import router as dictionary_router
 from app.api.documents import router as documents_router
 from app.api.extractor import router as extractor_router
 from app.api.traces import router as traces_router
 from app.config import Settings, get_settings
-from app.db.models import Base
+from app.db.models import Augment, Champion, HeroAugmentStat
 from app.db.qdrant_store import QdrantStore
-from app.db.session import build_engine_and_session_factory
+from app.db.session import build_engine_and_session_factory, ensure_schema_upgrades
 from app.logging_config import setup_logging
 from app.models.bge_embedder import BGEEmbedder, EmbedderProtocol
 from app.models.bge_reranker import BGEReranker, RerankerProtocol
@@ -76,8 +77,18 @@ def create_app(
             llm.is_configured(),
         )
         try:
-            Base.metadata.create_all(bind=engine)
-            logger.info("[Startup] 数据库表初始化完成")
+            ensure_schema_upgrades(engine)
+            logger.info("[Startup] 数据库表初始化与无损结构检查完成")
+            with session_factory() as db:
+                counts = services.dictionary_sync.ensure_seeded(db)
+                services.entity_tagger.bump_version()
+                logger.info(
+                    "[Startup] 三引擎结构化词典就绪 | champions=%d | items=%d | augments=%d | stats=%d",
+                    counts["champions"],
+                    counts["items"],
+                    counts["augments"],
+                    counts["stats"],
+                )
         except Exception:
             logger.exception("[Startup] 数据库初始化失败（请检查 PostgreSQL 服务是否启动）")
         try:
@@ -154,6 +165,7 @@ def create_app(
 
     app.include_router(extractor_router)
     app.include_router(documents_router)
+    app.include_router(dictionary_router)
     app.include_router(chat_router)
     app.include_router(traces_router)
 
@@ -162,9 +174,13 @@ def create_app(
         svc: AppServices = app.state.services
         db_ok = False
         db_error = None
+        dict_counts = {"champions": 0, "augments": 0, "stats": 0}
         try:
             with svc.session_factory() as db:
                 db.execute(text("SELECT 1"))
+                dict_counts["champions"] = int(db.scalar(select(func.count(Champion.id))) or 0)
+                dict_counts["augments"] = int(db.scalar(select(func.count(Augment.id))) or 0)
+                dict_counts["stats"] = int(db.scalar(select(func.count(HeroAugmentStat.id))) or 0)
             db_ok = True
         except Exception as exc:
             db_error = str(exc)
@@ -178,6 +194,7 @@ def create_app(
                 "error": db_error,
             },
             "qdrant": qdrant_status,
+            "dictionary": dict_counts,
             "models": {
                 "embedding_model": svc.settings.embedding_model,
                 "reranker_model": svc.settings.reranker_model,

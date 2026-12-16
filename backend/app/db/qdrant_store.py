@@ -53,7 +53,7 @@ class QdrantStore:
 
         # Payload indexes speed up server-side filtering & cascade delete
         if self.settings.qdrant_mode == "server":
-            for field_name in ("doc_id", "parent_id"):
+            for field_name in ("doc_id", "parent_id", "hero_tags", "augment_tags", "patch_version"):
                 try:
                     self.client.create_payload_index(
                         collection_name=self.collection_name,
@@ -94,6 +94,8 @@ class QdrantStore:
         sparse_indices: list[int],
         sparse_values: list[float],
         top_k: int = 20,
+        hero_ids: list[str] | None = None,
+        augment_ids: list[str] | None = None,
     ) -> list[dict[str, Any]]:
         if not self.client.collection_exists(self.collection_name):
             return []
@@ -106,6 +108,32 @@ class QdrantStore:
                 models.Prefetch(
                     query=models.SparseVector(indices=sparse_indices, values=sparse_values),
                     using="sparse",
+                    limit=top_k,
+                )
+            )
+
+        # Entity-boosted prefetch leg: elevates chunks tagged with queried heroes/augments via RRF
+        should_conditions: list[models.Condition] = []
+        if hero_ids:
+            should_conditions.append(
+                models.FieldCondition(
+                    key="hero_tags",
+                    match=models.MatchAny(any=list(hero_ids)),
+                )
+            )
+        if augment_ids:
+            should_conditions.append(
+                models.FieldCondition(
+                    key="augment_tags",
+                    match=models.MatchAny(any=list(augment_ids)),
+                )
+            )
+        if should_conditions:
+            prefetch.append(
+                models.Prefetch(
+                    query=dense_vec,
+                    using="dense",
+                    filter=models.Filter(should=should_conditions),
                     limit=top_k,
                 )
             )
@@ -130,6 +158,9 @@ class QdrantStore:
                     "doc_title": payload.get("doc_title", ""),
                     "section_path": payload.get("section_path", ""),
                     "chunk_index": payload.get("chunk_index", 0),
+                    "patch_version": payload.get("patch_version"),
+                    "hero_tags": list(payload.get("hero_tags") or []),
+                    "augment_tags": list(payload.get("augment_tags") or []),
                 }
             )
         return hits

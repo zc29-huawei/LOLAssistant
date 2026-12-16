@@ -13,6 +13,7 @@ from sqlalchemy.orm import Session
 from app.config import Settings, get_settings
 from app.db.models import ChildChunk, Document, ParentChunk, new_uuid
 from app.db.qdrant_store import QdrantStore
+from app.dictionary.entity_tagger import EntityTagger
 from app.ingestion.chunker import split_parent_child
 from app.ingestion.cleaner import clean_markdown
 from app.ingestion.parsers import parse_file
@@ -48,10 +49,12 @@ class DocumentIndexer:
         qdrant_store: QdrantStore,
         embedder: EmbedderProtocol,
         settings: Settings | None = None,
+        entity_tagger: EntityTagger | None = None,
     ):
         self.settings = settings or get_settings()
         self.qdrant_store = qdrant_store
         self.embedder = embedder
+        self.entity_tagger = entity_tagger or EntityTagger()
 
     def ingest_bytes(
         self,
@@ -60,6 +63,7 @@ class DocumentIndexer:
         file_bytes: bytes,
         chunk_params: ChunkParams | None = None,
         force_overwrite: bool = False,
+        patch_version: str | None = None,
     ) -> Document:
         params = chunk_params or ChunkParams(
             parent_chunk_size=self.settings.default_parent_chunk_size,
@@ -135,12 +139,23 @@ class DocumentIndexer:
         rel_raw = self._rel_path(raw_path)
         rel_cleaned = self._rel_path(cleaned_path)
 
+        frontmatter = (parsed.metadata or {}).get("frontmatter") or {}
+        effective_patch = (
+            (patch_version or "").strip()
+            or str(frontmatter.get("patch_version") or frontmatter.get("version") or "").strip()
+            or None
+        )
+
+        doc_heroes_union: set[str] = set()
+        doc_augs_union: set[str] = set()
+
         doc = Document(
             id=doc_id,
             filename=safe_name,
             file_ext=file_ext,
             file_hash=file_hash,
             source_url=parsed.source_url,
+            patch_version=effective_patch,
             raw_file_path=rel_raw,
             cleaned_md_path=rel_cleaned,
             cleaned_content=cleaned.cleaned_markdown,
@@ -152,6 +167,7 @@ class DocumentIndexer:
                 "child_chunk_size": params.child_chunk_size,
                 "child_chunk_overlap": params.child_chunk_overlap,
                 "title": parsed.title,
+                "patch_version": effective_patch,
                 "parser_meta": parsed.metadata,
             },
             parent_count=len(parent_drafts),
@@ -163,6 +179,11 @@ class DocumentIndexer:
         child_records_for_qdrant: list[dict[str, Any]] = []
         for p_draft in parent_drafts:
             parent_id = new_uuid()
+            p_heroes, p_augs = self.entity_tagger.extract_entities(
+                db, f"{parsed.title}\n{p_draft.section_path}\n{p_draft.content}"
+            )
+            doc_heroes_union.update(p_heroes)
+            doc_augs_union.update(p_augs)
             parent_row = ParentChunk(
                 id=parent_id,
                 doc_id=doc_id,
@@ -170,12 +191,22 @@ class DocumentIndexer:
                 section_path=p_draft.section_path,
                 content=p_draft.content,
                 char_count=len(p_draft.content),
-                metadata_={"doc_title": parsed.title},
+                metadata_={
+                    "doc_title": parsed.title,
+                    "patch_version": effective_patch,
+                    "hero_tags": p_heroes,
+                    "augment_tags": p_augs,
+                },
             )
             db.add(parent_row)
 
             for c_draft in p_draft.children:
                 child_id = new_uuid()
+                c_heroes, c_augs = self.entity_tagger.extract_entities(
+                    db, c_draft.embedded_content
+                )
+                merged_c_heroes = sorted(set(c_heroes) | set(p_heroes))
+                merged_c_augs = sorted(set(c_augs))
                 child_row = ChildChunk(
                     id=child_id,
                     parent_id=parent_id,
@@ -196,10 +227,18 @@ class DocumentIndexer:
                             "doc_title": parsed.title,
                             "section_path": p_draft.section_path,
                             "chunk_index": c_draft.chunk_index,
+                            "patch_version": effective_patch,
+                            "hero_tags": merged_c_heroes,
+                            "augment_tags": merged_c_augs,
                         },
                     }
                 )
 
+        doc.chunk_config = {
+            **doc.chunk_config,
+            "hero_tags": sorted(doc_heroes_union),
+            "augment_tags": sorted(doc_augs_union),
+        }
         db.commit()
 
         # Vectorize & upsert to Qdrant with failure compensation

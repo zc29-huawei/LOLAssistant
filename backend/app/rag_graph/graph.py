@@ -59,6 +59,7 @@ def build_rag_graph(
         nodes.route_after_rewrite,
         {
             "retrieve_children": "retrieve_children",
+            "generate_advice": "generate_advice",
             "generate_fallback": "generate_fallback",
         },
     )
@@ -97,6 +98,7 @@ def build_retrieval_graph(nodes: RAGGraphNodes):
         nodes.route_after_rewrite,
         {
             "retrieve_children": "retrieve_children",
+            "generate_advice": END,
             "generate_fallback": END,
         },
     )
