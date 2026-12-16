@@ -13,6 +13,7 @@ from app.dictionary.entity_tagger import EntityTagger
 from app.dictionary.sync_service import DictionarySyncService
 from app.ingestion.indexer import DocumentIndexer
 from app.ingestion.parsers import _run_rapid_ocr
+from app.live_client.service import LiveClientService
 from app.models.bge_embedder import EmbedderProtocol
 from app.models.bge_reranker import RerankerProtocol
 from app.models.llm_client import LLMClientProtocol
@@ -37,6 +38,7 @@ class AppServices:
     retrieval_graph: object
     rag_graph: object
     ocr_reader: Callable[[bytes], str]
+    live_client: LiveClientService
 
 
 def create_services(
@@ -48,6 +50,7 @@ def create_services(
     reranker: RerankerProtocol,
     llm_client: LLMClientProtocol,
     ocr_reader: Callable[[bytes], str] | None = None,
+    live_client: LiveClientService | None = None,
 ) -> AppServices:
     entity_tagger = EntityTagger()
     dictionary_sync = DictionarySyncService(settings=settings)
@@ -97,4 +100,5 @@ def create_services(
         retrieval_graph=retrieval_graph,
         rag_graph=rag_graph,
         ocr_reader=ocr_reader or _run_rapid_ocr,
+        live_client=live_client or LiveClientService(),
     )

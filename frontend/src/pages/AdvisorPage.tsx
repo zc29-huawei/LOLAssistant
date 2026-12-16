@@ -21,7 +21,9 @@ import {
   type AugmentCardItem,
   type AugmentCardsPayload,
   type CitationItem,
+  type LiveGameSnapshot,
 } from '../api/client'
+import { LiveSyncBar } from '../components/LiveSyncBar'
 import { MarkdownContent } from '../components/MarkdownContent'
 import { QuickPickPanel, type MatchSessionState } from '../components/QuickPickPanel'
 import { TracePanel, routeBadge } from '../components/TracePanel'
@@ -306,13 +308,35 @@ export function AdvisorPage() {
     setError(null)
   }
 
+  const handleApplyLiveGame = (snapshot: LiveGameSnapshot) => {
+    if (!snapshot.in_game) return
+    setSession((prev) => ({
+      ...prev,
+      hero: snapshot.active_hero?.champion_name || prev.hero,
+      enemyTags:
+        snapshot.enemy_tags && snapshot.enemy_tags.length > 0
+          ? snapshot.enemy_tags
+          : prev.enemyTags,
+    }))
+  }
+
   const displayedAnswer = result ? result.final_answer : streamAnswer
   const displayedCitations = result ? result.citations : streamCitations
   const displayedRoute = result ? result.route_decision : streamRoute
   const showAnswerCard = Boolean(result || streamAnswer || (loading && streamCitations.length > 0))
 
   return (
-    <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
+    <div className="space-y-4">
+      <LiveSyncBar
+        session={session}
+        onApplyLiveGame={handleApplyLiveGame}
+        augmentCards={augmentCards}
+        displayedAnswer={displayedAnswer}
+        loading={loading}
+        stageLabel={stageLabel}
+      />
+
+      <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
       {/* Left: Advisor Q&A */}
       <div className="space-y-5 lg:col-span-7">
         <div className="hextech-glow rounded-2xl border border-slate-800 bg-slate-900/75 p-5">
@@ -616,6 +640,7 @@ export function AdvisorPage() {
             </p>
           </div>
         )}
+      </div>
       </div>
     </div>
   )

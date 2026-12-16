@@ -16,6 +16,7 @@ from app.api.deps import AppServices, create_services
 from app.api.dictionary import router as dictionary_router
 from app.api.documents import router as documents_router
 from app.api.extractor import router as extractor_router
+from app.api.live import router as live_router
 from app.api.traces import router as traces_router
 from app.config import Settings, get_settings
 from app.db.models import Augment, Champion, HeroAugmentStat
@@ -44,6 +45,7 @@ def create_app(
     reranker: RerankerProtocol | None = None,
     llm_client: LLMClientProtocol | None = None,
     ocr_reader=None,
+    live_client=None,
 ) -> FastAPI:
     setup_logging()
     cfg = settings or get_settings()
@@ -64,6 +66,7 @@ def create_app(
         reranker=rr,
         llm_client=llm,
         ocr_reader=ocr_reader,
+        live_client=live_client,
     )
 
     @asynccontextmanager
@@ -168,6 +171,7 @@ def create_app(
     app.include_router(extractor_router)
     app.include_router(documents_router)
     app.include_router(dictionary_router)
+    app.include_router(live_router)
     app.include_router(chat_router)
     app.include_router(traces_router)
 

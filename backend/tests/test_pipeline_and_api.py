@@ -1398,3 +1398,107 @@ def test_phase3_ocr_augments_fuzzy_matching_and_match_context(tmp_path: Path):
         assert "【本局对局上下文】" in llm.last_prompt
         assert "由心及物" in llm.last_prompt
         assert "敌方多坦克/心之钢" in llm.last_prompt
+
+
+def test_phase4_live_client_sync_enemy_profiling_and_lan_info(tmp_path: Path):
+    from app.live_client.service import LiveClientService
+
+    # 1. Mock in-game 2999 Live Client Data payload (active player = Lux; enemies include Heartsteel tanks + healers)
+    mock_payload = {
+        "activePlayer": {"riotId": "Summoner#CN1", "riotIdGameName": "Summoner"},
+        "gameData": {"gameMode": "ARAM", "gameTime": 332.5},
+        "allPlayers": [
+            {
+                "riotId": "Summoner#CN1",
+                "team": "ORDER",
+                "championName": "拉克丝",
+                "rawChampionName": "game_character_displayname_Lux",
+                "level": 9,
+                "scores": {"kills": 5, "deaths": 2, "assists": 10},
+                "items": [{"itemID": 6655, "displayName": "卢登的伙伴", "count": 1}],
+            },
+            {
+                "riotId": "Enemy1#CN1",
+                "team": "CHAOS",
+                "championName": "赛恩",
+                "rawChampionName": "game_character_displayname_Sion",
+                "level": 9,
+                "scores": {"kills": 1, "deaths": 4, "assists": 6},
+                "items": [{"itemID": 3084, "displayName": "心之钢", "count": 1}],
+            },
+            {
+                "riotId": "Enemy2#CN1",
+                "team": "CHAOS",
+                "championName": "盖伦",
+                "rawChampionName": "game_character_displayname_Garen",
+                "level": 9,
+                "scores": {"kills": 3, "deaths": 3, "assists": 4},
+                "items": [{"itemID": 3084, "displayName": "心之钢", "count": 1}],
+            },
+            {
+                "riotId": "Enemy3#CN1",
+                "team": "CHAOS",
+                "championName": "索拉卡",
+                "rawChampionName": "game_character_displayname_Soraka",
+                "level": 8,
+                "scores": {"kills": 0, "deaths": 2, "assists": 12},
+                "items": [{"itemID": 6617, "displayName": "月石再生器", "count": 1}],
+            },
+        ],
+    }
+
+    in_game_transport = httpx.MockTransport(lambda _req: httpx.Response(200, json=mock_payload))
+    sub = tmp_path / "phase4_live"
+    settings = Settings(
+        project_root=sub,
+        database_url=f"sqlite:///{(sub / 'live.db').as_posix()}",
+        qdrant_mode="memory",
+        qdrant_collection="hextech_live_test",
+        embedding_dim=1024,
+    )
+    app = create_app(
+        settings=settings,
+        qdrant_store=QdrantStore(settings=settings),
+        embedder=DeterministicEmbedder(dim=1024),
+        reranker=LexicalOverlapReranker(),
+        llm_client=FakeLLMClient(),
+        live_client=LiveClientService(transport=in_game_transport),
+    )
+
+    with TestClient(app) as client:
+        res = client.get("/api/live/status")
+        assert res.status_code == 200
+        body = res.json()
+        assert body["in_game"] is True
+        assert body["game_mode"] == "ARAM"
+        assert body["game_time_sec"] == 332
+        assert body["active_hero"]["champion_id"] == "Lux"
+        assert body["active_hero"]["champion_name"] == "拉克丝"
+        assert len(body["allies"]) == 1
+        assert len(body["enemies"]) == 3
+        assert "敌方多坦克/心之钢" in body["enemy_tags"]
+        assert "敌方多回复/吸血" in body["enemy_tags"]
+
+        # 2. LAN second-screen info endpoint returns valid structure
+        lan_res = client.get("/api/live/lan-info")
+        assert lan_res.status_code == 200
+        lan = lan_res.json()
+        assert isinstance(lan["urls"], list)
+        assert "--host 0.0.0.0" in lan["bind_hint"]
+
+    # 3. Offline / not-in-game connection error gracefully returns in_game=False (never 500)
+    def _raise_connect(_req: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("Connection refused")
+
+    offline_app = create_app(
+        settings=settings,
+        qdrant_store=QdrantStore(settings=settings),
+        embedder=DeterministicEmbedder(dim=1024),
+        reranker=LexicalOverlapReranker(),
+        llm_client=FakeLLMClient(),
+        live_client=LiveClientService(transport=httpx.MockTransport(_raise_connect)),
+    )
+    with TestClient(offline_app) as client:
+        off_res = client.get("/api/live/status")
+        assert off_res.status_code == 200
+        assert off_res.json()["in_game"] is False

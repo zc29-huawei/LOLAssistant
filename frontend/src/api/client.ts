@@ -227,6 +227,40 @@ export interface OcrAugmentsResponse {
   elapsed_ms: number
 }
 
+export interface LivePlayerInfo {
+  champion_id: string
+  champion_name: string
+  title_zh: string
+  roles: string[]
+  aram_tier?: string | null
+  aram_win_rate?: number | null
+  level: number
+  kills: number
+  deaths: number
+  assists: number
+  items: Array<{ item_id: number; name: string; count: number }>
+  is_me: boolean
+}
+
+export interface LiveGameSnapshot {
+  in_game: boolean
+  message?: string
+  game_mode?: string
+  game_time_sec?: number
+  active_hero?: LivePlayerInfo | null
+  allies?: LivePlayerInfo[]
+  enemies?: LivePlayerInfo[]
+  enemy_tags?: string[]
+  enemy_profile?: string
+}
+
+export interface LanInfoResponse {
+  port: number
+  lan_ips: string[]
+  urls: string[]
+  bind_hint: string
+}
+
 export interface AugmentItem {
   id: string
   api_name?: string | null
@@ -518,6 +552,9 @@ export const api = {
     requestJson<{ cleared: number }>('/api/chat/cache', {
       method: 'DELETE',
     }),
+
+  getLiveStatus: () => requestJson<LiveGameSnapshot>('/api/live/status'),
+  getLanInfo: () => requestJson<LanInfoResponse>('/api/live/lan-info'),
 
   ocrAugments: (file: File | Blob, filename = 'clipboard.png') => {
     const form = new FormData()
