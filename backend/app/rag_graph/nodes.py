@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import inspect
 import logging
 import time
 from collections.abc import Iterator
@@ -35,6 +36,9 @@ from app.rag_graph.state import RAGGraphState
 logger = logging.getLogger(__name__)
 
 
+_TIER_RANK = {"S+": 0, "S": 1, "A": 2, "B": 3, "C": 4}
+
+
 def _norm_query(text: str) -> str:
     return " ".join((text or "").split()).lower()
 
@@ -68,6 +72,112 @@ class RAGGraphNodes:
         self.llm_client = llm_client
         self.settings = settings
         self.entity_tagger = entity_tagger or EntityTagger()
+
+    # ------------------------------------------------------------------
+    # LLM routing helpers (fast / slow model split)
+    # ------------------------------------------------------------------
+    def advice_model(self, answer_mode: str | None) -> str | None:
+        """Fast mode -> LLM_FAST_MODEL (falls back to LLM_MODEL); detailed mode -> LLM_MODEL."""
+        if (answer_mode or "fast") == "detailed":
+            return self.settings.llm_model
+        return self.settings.effective_fast_model
+
+    @staticmethod
+    def _accepted_kwargs(fn: Any, kwargs: dict[str, Any]) -> dict[str, Any]:
+        try:
+            params = inspect.signature(fn).parameters
+        except (TypeError, ValueError):
+            return kwargs
+        if any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
+            return kwargs
+        return {k: v for k, v in kwargs.items() if k in params}
+
+    def _llm_chat(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        temperature: float = 0.2,
+        max_tokens: int | None = None,
+        model: str | None = None,
+    ) -> str:
+        kwargs: dict[str, Any] = {
+            "system_prompt": system_prompt,
+            "user_prompt": user_prompt,
+            "temperature": temperature,
+        }
+        if max_tokens is not None:
+            kwargs["max_tokens"] = max_tokens
+        if model:
+            kwargs["model"] = model
+        return self.llm_client.chat(**self._accepted_kwargs(self.llm_client.chat, kwargs))
+
+    def build_augment_cards(
+        self,
+        query: str,
+        hero_text: str = "",
+        candidate_texts: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Rule-only, LLM-free, GPU-free structured cards for instant first-screen display."""
+        t0 = time.perf_counter()
+        with self.session_factory() as db:
+            q_heroes, q_augs = self.entity_tagger.extract_entities(db, query or "")
+            if hero_text:
+                h2, _ = self.entity_tagger.extract_entities(db, hero_text)
+                q_heroes = sorted(set(q_heroes) | set(h2))
+            if candidate_texts:
+                _, a2 = self.entity_tagger.extract_entities(db, " ".join(candidate_texts))
+                q_augs = sorted(set(q_augs) | set(a2))
+            facts = self._lookup_structured_facts(db, q_heroes, q_augs)
+
+        hero_id = q_heroes[0] if q_heroes else None
+        stats = facts.get("stats") or []
+        cards: list[dict[str, Any]] = []
+        for a in facts.get("augments") or []:
+            own = [s for s in stats if s["augment_id"] == a["id"]]
+            exact = [s for s in own if hero_id and s["champion_id"] == hero_id]
+            wildcard = [s for s in own if s["champion_id"] == "*"]
+            best = (exact or wildcard or [None])[0]
+            cards.append(
+                {
+                    "augment_id": a["id"],
+                    "name_zh": a["name_zh"],
+                    "rarity": a["rarity"],
+                    "description_zh": a.get("description_zh") or "",
+                    "tags": a.get("tags") or [],
+                    "tier": best["tier"] if best else None,
+                    "win_rate": best.get("win_rate") if best else None,
+                    "synergy_note": best.get("synergy_note") if best else "",
+                    "tier_scope": (
+                        "hero" if exact else ("general" if wildcard else None)
+                    ),
+                }
+            )
+        cards.sort(
+            key=lambda c: (
+                _TIER_RANK.get(c["tier"] or "", 9),
+                -(c["win_rate"] or 0.0),
+            )
+        )
+        if cards and cards[0]["tier"] and cards[0]["tier"] != "C":
+            cards[0]["recommended"] = True
+        hero_card = None
+        if facts.get("champions"):
+            c0 = facts["champions"][0]
+            hero_card = {
+                "id": c0["id"],
+                "name_zh": c0["name_zh"],
+                "title_zh": c0.get("title_zh"),
+                "aram_tier": c0.get("aram_tier"),
+                "aram_win_rate": c0.get("aram_win_rate"),
+            }
+        elapsed_ms = int((time.perf_counter() - t0) * 1000)
+        return {
+            "hero": hero_card,
+            "cards": cards,
+            "detected_heroes": q_heroes,
+            "detected_augments": q_augs,
+            "elapsed_ms": elapsed_ms,
+        }
 
     def _lookup_structured_facts(
         self,
@@ -187,27 +297,33 @@ class RAGGraphNodes:
         logger.info("[RAG][analyze_query] 开始解析提问 | user_query=%s", user_query)
         expanded_query, matched_aliases = _apply_alias_expansion(user_query)
 
+        # Rule-based entity detection first (sub-millisecond, no LLM)
+        with self.session_factory() as db:
+            detected_heroes, detected_augments = self.entity_tagger.extract_entities(
+                db, f"{user_query} {expanded_query}"
+            )
+            structured_facts = self._lookup_structured_facts(db, detected_heroes, detected_augments)
+
         final_search_query = expanded_query
         method = "alias_rules"
 
-        if self.llm_client.is_configured():
+        if detected_heroes and detected_augments:
+            # Standard hero + augment names already resolved by the dictionary -> skip LLM rewrite
+            method = "structured_entities_direct"
+            logger.info("[RAG][analyze_query] 已用字典识别英雄+海克斯，跳过 LLM 检索词改写")
+        elif self.llm_client.is_configured():
             try:
-                llm_rewritten = self.llm_client.chat(
+                llm_rewritten = self._llm_chat(
                     system_prompt=QUERY_NORMALIZE_SYSTEM,
                     user_prompt=f"玩家提问：{user_query}\n规则补全参考：{expanded_query}",
                     temperature=0.0,
+                    model=self.settings.effective_fast_model,
                 )
                 if llm_rewritten:
                     final_search_query = llm_rewritten.splitlines()[0].strip()
                     method = "llm+alias_rules"
             except Exception as exc:
                 logger.exception("[RAG][analyze_query] LLM 改写失败，降级使用规则别名扩展: %s", exc)
-
-        with self.session_factory() as db:
-            detected_heroes, detected_augments = self.entity_tagger.extract_entities(
-                db, f"{user_query} {expanded_query}"
-            )
-            structured_facts = self._lookup_structured_facts(db, detected_heroes, detected_augments)
 
         elapsed_ms = int((time.perf_counter() - t0) * 1000)
         logger.info(
@@ -502,10 +618,11 @@ class RAGGraphNodes:
         method = "broaden_fallback"
         if self.llm_client.is_configured():
             try:
-                rewritten = self.llm_client.chat(
+                rewritten = self._llm_chat(
                     system_prompt=QUERY_RETRY_SYSTEM,
                     user_prompt=f"原问题：{user_query}\n上次未命中的检索词：{prev_query}",
                     temperature=0.2,
+                    model=self.settings.effective_fast_model,
                 )
                 if rewritten:
                     broadened = rewritten.splitlines()[0].strip()
@@ -622,6 +739,18 @@ class RAGGraphNodes:
             )
 
         sections: list[str] = [f"玩家问题：{user_query}"]
+        ctx = state.get("match_context") or {}
+        ctx_lines: list[str] = []
+        if ctx.get("hero"):
+            ctx_lines.append(f"- 我方英雄：{ctx['hero']}")
+        if ctx.get("candidates"):
+            ctx_lines.append(f"- 本轮三选一候选海克斯：{'、'.join(ctx['candidates'])}")
+        if ctx.get("owned"):
+            ctx_lines.append(f"- 本局已选海克斯：{'、'.join(ctx['owned'])}")
+        if ctx.get("enemy_profile"):
+            ctx_lines.append(f"- 敌方阵容画像：{ctx['enemy_profile']}")
+        if ctx_lines:
+            sections.append("【本局对局上下文】\n" + "\n".join(ctx_lines))
         if structured_block:
             sections.append(f"【一、官方结构化字典与统计梯度基准】\n{structured_block}")
         if evidence_blocks:
@@ -666,42 +795,29 @@ class RAGGraphNodes:
         user_prompt: str,
         max_tokens: int | None,
         citations: list[dict[str, Any]],
+        model: str | None = None,
     ) -> Iterator[str]:
         if not self.llm_client.is_configured():
             yield self._build_unconfigured_llm_summary(citations)
             return
 
+        kwargs: dict[str, Any] = {
+            "system_prompt": system_prompt,
+            "user_prompt": user_prompt,
+            "temperature": 0.2,
+        }
+        if max_tokens is not None:
+            kwargs["max_tokens"] = max_tokens
+        if model:
+            kwargs["model"] = model
+
         stream_fn = getattr(self.llm_client, "stream_chat", None)
         if callable(stream_fn):
-            if max_tokens is not None:
-                yield from stream_fn(
-                    system_prompt=system_prompt,
-                    user_prompt=user_prompt,
-                    temperature=0.2,
-                    max_tokens=max_tokens,
-                )
-            else:
-                yield from stream_fn(
-                    system_prompt=system_prompt,
-                    user_prompt=user_prompt,
-                    temperature=0.2,
-                )
+            yield from stream_fn(**self._accepted_kwargs(stream_fn, kwargs))
             return
 
         # Fallback for mock clients implementing only synchronous chat()
-        if max_tokens is not None:
-            yield self.llm_client.chat(
-                system_prompt=system_prompt,
-                user_prompt=user_prompt,
-                temperature=0.2,
-                max_tokens=max_tokens,
-            )
-        else:
-            yield self.llm_client.chat(
-                system_prompt=system_prompt,
-                user_prompt=user_prompt,
-                temperature=0.2,
-            )
+        yield self.llm_client.chat(**self._accepted_kwargs(self.llm_client.chat, kwargs))
 
     def generate_advice(self, state: RAGGraphState) -> dict[str, Any]:
         t0 = time.perf_counter()
@@ -718,26 +834,13 @@ class RAGGraphNodes:
             self.llm_client.is_configured(),
         )
         if self.llm_client.is_configured():
-            if max_tokens is not None:
-                try:
-                    answer = self.llm_client.chat(
-                        system_prompt=system_prompt,
-                        user_prompt=user_prompt,
-                        temperature=0.2,
-                        max_tokens=max_tokens,
-                    )
-                except TypeError:
-                    answer = self.llm_client.chat(
-                        system_prompt=system_prompt,
-                        user_prompt=user_prompt,
-                        temperature=0.2,
-                    )
-            else:
-                answer = self.llm_client.chat(
-                    system_prompt=system_prompt,
-                    user_prompt=user_prompt,
-                    temperature=0.2,
-                )
+            answer = self._llm_chat(
+                system_prompt=system_prompt,
+                user_prompt=user_prompt,
+                temperature=0.2,
+                max_tokens=max_tokens,
+                model=self.advice_model(answer_mode),
+            )
         else:
             answer = self._build_unconfigured_llm_summary(citations)
 

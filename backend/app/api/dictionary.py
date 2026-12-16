@@ -122,6 +122,7 @@ def sync_dictionary(payload: SyncDictionaryRequest, request: Request):
                 overwrite_custom=payload.overwrite_custom,
             )
             services.entity_tagger.bump_version()
+            services.answer_cache.invalidate_all("字典在线同步")
             return result
         except Exception as exc:
             logger.exception("[Dictionary API] 在线同步失败")
@@ -205,6 +206,7 @@ def _upsert_custom_augment(
         db.commit()
         db.refresh(row)
         services.entity_tagger.bump_version()
+        services.answer_cache.invalidate_all(f"覆写海克斯 {row.id}")
         logger.info("[Dictionary API] 手动保存/覆写海克斯 | id=%s | name=%s", row.id, row.name_zh)
         return _serialize_augment(row)
 
@@ -326,4 +328,5 @@ def import_hero_augment_stats(payload: ImportStatsRequest, request: Request):
             patch_version=payload.patch_version,
         )
         logger.info("[Dictionary API] 批量导入英雄×海克斯梯度完成 | %s", summary)
+        services.answer_cache.invalidate_all("导入胜率梯度")
         return summary

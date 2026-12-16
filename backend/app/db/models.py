@@ -145,6 +145,19 @@ class QueryTrace(Base):
 Index("ix_query_traces_created_at", QueryTrace.created_at.desc())
 
 
+class AnswerCache(Base):
+    __tablename__ = "answer_cache"
+
+    cache_key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    answer_mode: Mapped[str] = mapped_column(String(16), nullable=False, default="fast")
+    payload: Mapped[dict[str, Any]] = mapped_column(JsonType, nullable=False, default=dict)
+    hit_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+    last_hit_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
 class Champion(Base):
     __tablename__ = "champions"
 

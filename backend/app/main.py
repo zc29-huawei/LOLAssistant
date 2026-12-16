@@ -200,6 +200,7 @@ def create_app(
                 "reranker_model": svc.settings.reranker_model,
                 "device": svc.embedder.device_info(),
                 "llm_model": svc.settings.llm_model,
+                "llm_fast_model": svc.settings.effective_fast_model,
                 "llm_configured": svc.llm_client.is_configured(),
             },
         }

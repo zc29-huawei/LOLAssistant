@@ -6,6 +6,7 @@ from sqlalchemy import Engine
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.config import Settings
+from app.cache.answer_cache import AnswerCacheService
 from app.db.qdrant_store import QdrantStore
 from app.dictionary.entity_tagger import EntityTagger
 from app.dictionary.sync_service import DictionarySyncService
@@ -28,6 +29,7 @@ class AppServices:
     llm_client: LLMClientProtocol
     entity_tagger: EntityTagger
     dictionary_sync: DictionarySyncService
+    answer_cache: AnswerCacheService
     indexer: DocumentIndexer
     rag_nodes: RAGGraphNodes
     retrieval_graph: object
@@ -45,6 +47,11 @@ def create_services(
 ) -> AppServices:
     entity_tagger = EntityTagger()
     dictionary_sync = DictionarySyncService(settings=settings)
+    answer_cache = AnswerCacheService(
+        session_factory=session_factory,
+        enabled=settings.answer_cache_enabled,
+        lru_size=settings.answer_cache_lru_size,
+    )
     indexer = DocumentIndexer(
         qdrant_store=qdrant_store,
         embedder=embedder,
@@ -80,6 +87,7 @@ def create_services(
         llm_client=llm_client,
         entity_tagger=entity_tagger,
         dictionary_sync=dictionary_sync,
+        answer_cache=answer_cache,
         indexer=indexer,
         rag_nodes=rag_nodes,
         retrieval_graph=retrieval_graph,

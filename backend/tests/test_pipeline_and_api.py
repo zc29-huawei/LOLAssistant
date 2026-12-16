@@ -1016,3 +1016,304 @@ def test_entity_tagging_patch_boost_and_three_engine_fusion(tmp_path: Path):
         )
         assert res_fb.status_code == 200
         assert res_fb.json()["route_decision"] == "fallback_no_evidence"
+
+
+def test_phase2_fast_slow_model_routing_and_50ms_augment_cards(tmp_path: Path):
+    import json
+
+    class ModelTrackingLLM(FakeLLMClient):
+        def __init__(self):
+            self.calls: list[dict] = []
+
+        def chat(
+            self,
+            system_prompt: str,
+            user_prompt: str,
+            temperature: float = 0.2,
+            max_tokens: int | None = None,
+            model: str | None = None,
+        ) -> str:
+            self.calls.append(
+                {
+                    "method": "chat",
+                    "model": model,
+                    "max_tokens": max_tokens,
+                    "system_prompt": system_prompt,
+                    "user_prompt": user_prompt,
+                }
+            )
+            return super().chat(system_prompt, user_prompt, temperature)
+
+        def stream_chat(
+            self,
+            system_prompt: str,
+            user_prompt: str,
+            temperature: float = 0.2,
+            max_tokens: int | None = None,
+            model: str | None = None,
+        ):
+            self.calls.append(
+                {
+                    "method": "stream_chat",
+                    "model": model,
+                    "max_tokens": max_tokens,
+                    "system_prompt": system_prompt,
+                }
+            )
+            yield "### 一、直接结论\n"
+            yield "推荐 **珠光护手** [1]。\n"
+
+    def _parse_sse(raw_text: str) -> list[tuple[str, dict]]:
+        events: list[tuple[str, dict]] = []
+        for block in raw_text.strip().split("\n\n"):
+            if not block.strip():
+                continue
+            ev_name = ""
+            data_str = ""
+            for line in block.splitlines():
+                if line.startswith("event:"):
+                    ev_name = line[6:].strip()
+                elif line.startswith("data:"):
+                    data_str = line[5:].strip()
+            if ev_name and data_str:
+                events.append((ev_name, json.loads(data_str)))
+        return events
+
+    sub = tmp_path / "phase2_routing"
+    settings = Settings(
+        project_root=sub,
+        database_url=f"sqlite:///{(sub / 'routing.db').as_posix()}",
+        qdrant_mode="memory",
+        qdrant_collection="hextech_routing_test",
+        embedding_dim=1024,
+        rerank_score_threshold=0.2,
+        llm_model="qwen-max",
+        llm_fast_model="qwen-turbo",
+    )
+    llm = ModelTrackingLLM()
+    app = create_app(
+        settings=settings,
+        qdrant_store=QdrantStore(settings=settings),
+        embedder=DeterministicEmbedder(dim=1024),
+        reranker=LexicalOverlapReranker(),
+        llm_client=llm,
+    )
+
+    sample_md = (
+        "# 拉克丝与心之钢攻略\n\n## 拉克丝\n\n"
+        "珠光护手让拉克丝技能暴击，尤里卡提供极高技能急速。\n\n"
+        "## 心之钢\n\n大乱斗切忌盲目裸心之钢。"
+    ).encode("utf-8")
+
+    with TestClient(app) as client:
+        health = client.get("/api/health")
+        assert health.status_code == 200
+        assert health.json()["models"]["llm_model"] == "qwen-max"
+        assert health.json()["models"]["llm_fast_model"] == "qwen-turbo"
+
+        assert (
+            client.post(
+                "/api/documents/upload",
+                files={"file": ("lux.md", sample_md, "text/markdown")},
+            ).status_code
+            == 200
+        )
+
+        # 1. Fast SSE stream: augment_cards arrives before citations/delta, skips LLM query rewrite, uses fast model
+        res_fast = client.post(
+            "/api/chat/ask-stream",
+            json={"query": "拉克丝刷出珠光护手和尤里卡怎么选？", "answer_mode": "fast"},
+        )
+        assert res_fast.status_code == 200
+        events = _parse_sse(res_fast.text)
+        ev_names = [e[0] for e in events]
+        assert "augment_cards" in ev_names
+        assert ev_names.index("augment_cards") < ev_names.index("citations")
+        assert ev_names.index("augment_cards") < ev_names.index("delta")
+
+        cards_payload = next(p for name, p in events if name == "augment_cards")
+        assert cards_payload["hero"]["id"] == "Lux"
+        assert len(cards_payload["cards"]) == 2
+        assert cards_payload["cards"][0].get("recommended") is True
+
+        done_payload = events[-1][1]
+        assert done_payload["trace"]["rewritten_queries"][0]["method"] == "structured_entities_direct"
+        # Zero rewrite LLM calls + 1 fast-model stream_chat call
+        assert len(llm.calls) == 1
+        assert llm.calls[0]["method"] == "stream_chat"
+        assert llm.calls[0]["model"] == "qwen-turbo"
+        assert llm.calls[0]["max_tokens"] == 900
+
+        # 2. Detailed mode uses strong llm_model (qwen-max)
+        llm.calls.clear()
+        res_det = client.post(
+            "/api/chat/ask",
+            json={"query": "拉克丝刷出珠光护手和尤里卡怎么选？", "answer_mode": "detailed"},
+        )
+        assert res_det.status_code == 200
+        assert len(llm.calls) == 1
+        assert llm.calls[0]["method"] == "chat"
+        assert llm.calls[0]["model"] == "qwen-max"
+        assert llm.calls[0]["max_tokens"] is None
+
+        # 3. Free-text query without both hero+augment falls back to fast model for query rewrite
+        llm.calls.clear()
+        res_free = client.post(
+            "/api/chat/ask",
+            json={"query": "海克斯大乱斗为什么不要盲目裸心之钢？", "answer_mode": "detailed"},
+        )
+        assert res_free.status_code == 200
+        assert len(llm.calls) >= 2
+        assert llm.calls[0]["model"] == "qwen-turbo"  # analyze_query rewrite uses fast model
+        assert llm.calls[-1]["model"] == "qwen-max"   # detailed advice uses strong model
+
+
+def test_phase2_two_level_answer_cache_and_invalidation(tmp_path: Path):
+    class CountingLLM(FakeLLMClient):
+        def __init__(self):
+            self.call_count = 0
+
+        def chat(
+            self,
+            system_prompt: str,
+            user_prompt: str,
+            temperature: float = 0.2,
+            max_tokens: int | None = None,
+            model: str | None = None,
+        ) -> str:
+            self.call_count += 1
+            return super().chat(system_prompt, user_prompt, temperature)
+
+        def stream_chat(
+            self,
+            system_prompt: str,
+            user_prompt: str,
+            temperature: float = 0.2,
+            max_tokens: int | None = None,
+            model: str | None = None,
+        ):
+            self.call_count += 1
+            yield f"缓存测试回答 #{self.call_count} [1]。"
+
+    sub = tmp_path / "phase2_cache"
+    settings = Settings(
+        project_root=sub,
+        database_url=f"sqlite:///{(sub / 'cache.db').as_posix()}",
+        qdrant_mode="memory",
+        qdrant_collection="hextech_cache_test",
+        embedding_dim=1024,
+        rerank_score_threshold=0.2,
+        answer_cache_enabled=True,
+    )
+    llm = CountingLLM()
+    app = create_app(
+        settings=settings,
+        qdrant_store=QdrantStore(settings=settings),
+        embedder=DeterministicEmbedder(dim=1024),
+        reranker=LexicalOverlapReranker(),
+        llm_client=llm,
+    )
+
+    sample_md = (
+        "# 拉克丝海克斯攻略\n\n## 拉克丝\n\n"
+        "拉克丝刷出珠光护手和尤里卡时优先珠光护手。"
+    ).encode("utf-8")
+
+    with TestClient(app) as client:
+        assert (
+            client.post(
+                "/api/documents/upload",
+                files={"file": ("lux.md", sample_md, "text/markdown")},
+            ).status_code
+            == 200
+        )
+
+        # 1. First structured request -> cache miss -> LLM called once
+        r1 = client.post(
+            "/api/chat/ask",
+            json={
+                "hero": "拉克丝",
+                "candidates": ["珠光护手", "尤里卡"],
+                "answer_mode": "fast",
+            },
+        )
+        assert r1.status_code == 200
+        assert r1.json()["cache_hit"] is False
+        assert llm.call_count == 1
+
+        # 2. Reordered candidates + hero alias ("光辉") -> L1 memory cache hit, 0 LLM calls
+        r2 = client.post(
+            "/api/chat/ask",
+            json={
+                "hero": "光辉",
+                "candidates": ["尤里卡", "珠光护手"],
+                "answer_mode": "fast",
+            },
+        )
+        assert r2.status_code == 200
+        assert r2.json()["cache_hit"] is True
+        assert r2.json()["cache_level"] == "memory"
+        assert llm.call_count == 1
+
+        # 3. Evict L1 LRU -> hits L2 DB (postgres/sqlite) cache, still 0 new LLM calls
+        app.state.services.answer_cache._lru.clear()
+        r3 = client.post(
+            "/api/chat/ask",
+            json={
+                "hero": "拉克丝",
+                "candidates": ["珠光护手", "尤里卡"],
+                "answer_mode": "fast",
+            },
+        )
+        assert r3.status_code == 200
+        assert r3.json()["cache_hit"] is True
+        assert r3.json()["cache_level"] == "postgres"
+        assert llm.call_count == 1
+
+        # 4. force_refresh=True bypasses cache and recomputes
+        r4 = client.post(
+            "/api/chat/ask",
+            json={
+                "hero": "拉克丝",
+                "candidates": ["珠光护手", "尤里卡"],
+                "answer_mode": "fast",
+                "force_refresh": True,
+            },
+        )
+        assert r4.status_code == 200
+        assert r4.json()["cache_hit"] is False
+        assert llm.call_count == 2
+
+        # 5. fallback_no_evidence must never be cached
+        fb1 = client.post("/api/chat/ask", json={"query": "完全无关的量子力学公式推导"})
+        fb2 = client.post("/api/chat/ask", json={"query": "完全无关的量子力学公式推导"})
+        assert fb1.json()["route_decision"] == "fallback_no_evidence"
+        assert fb1.json()["cache_hit"] is False
+        assert fb2.json()["cache_hit"] is False
+
+        # 6. Cache stats endpoint & automatic invalidation on dictionary augment override
+        stats = client.get("/api/chat/cache/stats").json()
+        assert stats["enabled"] is True
+        assert stats["memory_entries"] >= 1
+        assert stats["persisted_entries"] >= 1
+
+        assert (
+            client.post(
+                "/api/dictionary/augments",
+                json={
+                    "id": "jeweled_gauntlet",
+                    "name_zh": "珠光护手",
+                    "rarity": "prismatic",
+                    "description_zh": "更新数值触发缓存自动失效。",
+                },
+            ).status_code
+            == 200
+        )
+        stats_after = client.get("/api/chat/cache/stats").json()
+        assert stats_after["persisted_entries"] == 0
+        assert stats_after["memory_entries"] == 0
+
+        # 7. Manual cache clear endpoint works cleanly
+        del_res = client.delete("/api/chat/cache")
+        assert del_res.status_code == 200
+        assert del_res.json()["cleared"] == 0

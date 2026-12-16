@@ -20,6 +20,7 @@ class LLMClientProtocol(Protocol):
         user_prompt: str,
         temperature: float = 0.2,
         max_tokens: int | None = None,
+        model: str | None = None,
     ) -> str: ...
     def stream_chat(
         self,
@@ -27,6 +28,7 @@ class LLMClientProtocol(Protocol):
         user_prompt: str,
         temperature: float = 0.2,
         max_tokens: int | None = None,
+        model: str | None = None,
     ) -> Iterator[str]: ...
 
 
@@ -56,7 +58,9 @@ class LLMClient:
         user_prompt: str,
         temperature: float = 0.2,
         max_tokens: int | None = None,
+        model: str | None = None,
     ) -> str:
+        use_model = model or self.settings.llm_model
         if not self.is_configured():
             logger.error("[LLM] 调用中止：尚未在 .env 中配置有效的 LLM_API_KEY")
             raise RuntimeError(
@@ -66,13 +70,13 @@ class LLMClient:
         t0 = time.perf_counter()
         logger.info(
             "[LLM] 开始调用云端大模型 | model=%s | base_url=%s | prompt_chars=%d | max_tokens=%s",
-            self.settings.llm_model,
+            use_model,
             self.settings.llm_base_url,
             len(system_prompt) + len(user_prompt),
             max_tokens,
         )
         kwargs: dict = {
-            "model": self.settings.llm_model,
+            "model": use_model,
             "temperature": temperature,
             "messages": [
                 {"role": "system", "content": system_prompt},
@@ -87,7 +91,7 @@ class LLMClient:
             elapsed_ms = int((time.perf_counter() - t0) * 1000)
             logger.exception(
                 "[LLM] 云端大模型调用失败 | model=%s | base_url=%s | elapsed=%dms",
-                self.settings.llm_model,
+                use_model,
                 self.settings.llm_base_url,
                 elapsed_ms,
             )
@@ -96,7 +100,7 @@ class LLMClient:
         elapsed_ms = int((time.perf_counter() - t0) * 1000)
         logger.info(
             "[LLM] 云端大模型返回成功 | model=%s | output_chars=%d | elapsed=%dms",
-            self.settings.llm_model,
+            use_model,
             len(content or ""),
             elapsed_ms,
         )
@@ -108,7 +112,9 @@ class LLMClient:
         user_prompt: str,
         temperature: float = 0.2,
         max_tokens: int | None = None,
+        model: str | None = None,
     ) -> Iterator[str]:
+        use_model = model or self.settings.llm_model
         if not self.is_configured():
             logger.error("[LLM] 流式调用中止：尚未在 .env 中配置有效的 LLM_API_KEY")
             raise RuntimeError(
@@ -120,13 +126,13 @@ class LLMClient:
         output_chars = 0
         logger.info(
             "[LLM] 开始流式调用云端大模型 | model=%s | base_url=%s | prompt_chars=%d | max_tokens=%s",
-            self.settings.llm_model,
+            use_model,
             self.settings.llm_base_url,
             len(system_prompt) + len(user_prompt),
             max_tokens,
         )
         kwargs: dict = {
-            "model": self.settings.llm_model,
+            "model": use_model,
             "temperature": temperature,
             "stream": True,
             "messages": [
@@ -148,7 +154,7 @@ class LLMClient:
                         logger.info(
                             "[LLM] 收到首个流式 Token (TTFT=%dms) | model=%s",
                             first_token_ms,
-                            self.settings.llm_model,
+                            use_model,
                         )
                     output_chars += len(delta)
                     yield delta
@@ -156,7 +162,7 @@ class LLMClient:
             elapsed_ms = int((time.perf_counter() - t0) * 1000)
             logger.exception(
                 "[LLM] 云端大模型流式调用失败 | model=%s | base_url=%s | elapsed=%dms",
-                self.settings.llm_model,
+                use_model,
                 self.settings.llm_base_url,
                 elapsed_ms,
             )
@@ -164,7 +170,7 @@ class LLMClient:
         elapsed_ms = int((time.perf_counter() - t0) * 1000)
         logger.info(
             "[LLM] 云端大模型流式完成 | model=%s | output_chars=%d | ttft=%sms | elapsed=%dms",
-            self.settings.llm_model,
+            use_model,
             output_chars,
             first_token_ms if first_token_ms is not None else "-",
             elapsed_ms,

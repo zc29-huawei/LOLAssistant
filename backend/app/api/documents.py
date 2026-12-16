@@ -62,15 +62,19 @@ def _run_ingest_bytes(
     patch_version: str | None = None,
 ) -> dict:
     with services.session_factory() as db:
-        doc = services.indexer.ingest_bytes(
-            db=db,
-            filename=filename,
-            file_bytes=file_bytes,
-            chunk_params=params,
-            force_overwrite=force_overwrite,
-            patch_version=patch_version,
-        )
-        return _serialize_document_summary(doc)
+        try:
+            doc = services.indexer.ingest_bytes(
+                db=db,
+                filename=filename,
+                file_bytes=file_bytes,
+                chunk_params=params,
+                force_overwrite=force_overwrite,
+                patch_version=patch_version,
+            )
+            return _serialize_document_summary(doc)
+        finally:
+            # Knowledge base changed (or a previous doc was replaced): cached answers may be stale
+            services.answer_cache.invalidate_all(f"文档入库 {filename}")
 
 
 @router.post("/upload")
@@ -195,6 +199,8 @@ def ingest_server_file(payload: IngestServerFileRequest, request: Request):
         except Exception as exc:
             logger.exception("[Documents] 归档文件入库异常 (%s)", payload.filename)
             raise HTTPException(status_code=500, detail=f"文档入库失败: {exc}") from exc
+        finally:
+            services.answer_cache.invalidate_all(f"归档入库 {payload.filename}")
 
 
 @router.get("")
@@ -259,4 +265,5 @@ def delete_document(doc_id: str, request: Request):
             logger.warning("[Documents] 删除失败，文档不存在 doc_id=%s", doc_id)
             raise HTTPException(status_code=404, detail="文档不存在。")
         logger.info("[Documents] 级联删除完成 doc_id=%s", doc_id)
+        services.answer_cache.invalidate_all(f"删除文档 {doc_id}")
         return {"deleted": True, "doc_id": doc_id}

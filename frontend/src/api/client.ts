@@ -18,6 +18,7 @@ export interface HealthStatus {
     reranker_model: string
     device: string
     llm_model: string
+    llm_fast_model?: string
     llm_configured: boolean
   }
 }
@@ -221,6 +222,48 @@ export interface HeroAugmentStatItem {
 
 export type AnswerMode = 'fast' | 'detailed'
 
+export interface AugmentCardItem {
+  augment_id: string
+  name_zh: string
+  rarity: 'silver' | 'gold' | 'prismatic' | string
+  description_zh: string
+  tags: string[]
+  tier?: string | null
+  win_rate?: number | null
+  synergy_note?: string
+  tier_scope?: 'hero' | 'general' | null
+  recommended?: boolean
+}
+
+export interface AugmentCardsPayload {
+  hero?: {
+    id: string
+    name_zh: string
+    title_zh?: string | null
+    aram_tier?: string | null
+    aram_win_rate?: number | null
+  } | null
+  cards: AugmentCardItem[]
+  detected_heroes?: string[]
+  detected_augments?: string[]
+  elapsed_ms?: number
+}
+
+export interface AskOptions {
+  forceRefresh?: boolean
+  hero?: string
+  candidates?: string[]
+  ownedAugments?: string[]
+  enemyProfile?: string
+}
+
+export interface AnswerCacheStats {
+  enabled: boolean
+  memory_entries: number
+  persisted_entries: number
+  total_hits: number
+}
+
 export interface AskResponse {
   trace_id: string
   user_query: string
@@ -229,6 +272,10 @@ export interface AskResponse {
   final_answer: string
   citations: CitationItem[]
   total_latency_ms: number
+  cache_hit?: boolean
+  cache_level?: 'memory' | 'postgres' | string
+  cache_original_latency_ms?: number
+  augment_cards?: AugmentCardsPayload
   trace: TracePayload
 }
 
@@ -317,11 +364,19 @@ export const api = {
       { method: 'DELETE' },
     ),
 
-  askAdvisor: (query: string, answerMode: AnswerMode = 'fast') =>
+  askAdvisor: (query: string, answerMode: AnswerMode = 'fast', options?: AskOptions) =>
     requestJson<AskResponse>('/api/chat/ask', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ query, answer_mode: answerMode }),
+      body: JSON.stringify({
+        query,
+        answer_mode: answerMode,
+        hero: options?.hero,
+        candidates: options?.candidates ?? [],
+        owned_augments: options?.ownedAugments ?? [],
+        enemy_profile: options?.enemyProfile ?? '',
+        force_refresh: options?.forceRefresh ?? false,
+      }),
     }),
 
   askAdvisorStream: async (
@@ -329,16 +384,27 @@ export const api = {
     answerMode: AnswerMode,
     handlers: {
       signal?: AbortSignal
+      options?: AskOptions
       onStage?: (data: { node: string; label: string }) => void
+      onAugmentCards?: (data: AugmentCardsPayload) => void
       onCitations?: (data: { route_decision: string; citations: CitationItem[] }) => void
       onDelta?: (text: string) => void
       onDone?: (resp: AskResponse) => void
     },
   ): Promise<void> => {
+    const opts = handlers.options
     const res = await fetch('/api/chat/ask-stream', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ query, answer_mode: answerMode }),
+      body: JSON.stringify({
+        query,
+        answer_mode: answerMode,
+        hero: opts?.hero,
+        candidates: opts?.candidates ?? [],
+        owned_augments: opts?.ownedAugments ?? [],
+        enemy_profile: opts?.enemyProfile ?? '',
+        force_refresh: opts?.forceRefresh ?? false,
+      }),
       signal: handlers.signal,
     })
     if (!res.ok) {
@@ -375,6 +441,8 @@ export const api = {
       const payload = JSON.parse(dataLines.join('\n'))
       if (eventName === 'stage') {
         handlers.onStage?.(payload)
+      } else if (eventName === 'augment_cards') {
+        handlers.onAugmentCards?.(payload as AugmentCardsPayload)
       } else if (eventName === 'citations') {
         handlers.onCitations?.(payload)
       } else if (eventName === 'delta') {
@@ -406,6 +474,12 @@ export const api = {
       throw new Error('流式连接意外中断，未收到完整结束信号。')
     }
   },
+
+  getCacheStats: () => requestJson<AnswerCacheStats>('/api/chat/cache/stats'),
+  clearAnswerCache: () =>
+    requestJson<{ cleared: number }>('/api/chat/cache', {
+      method: 'DELETE',
+    }),
 
   listTraces: (routeDecision?: string) => {
     const qs = routeDecision ? `?route_decision=${encodeURIComponent(routeDecision)}` : ''

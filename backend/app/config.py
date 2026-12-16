@@ -23,6 +23,12 @@ class Settings(BaseSettings):
     llm_api_key: str = ""
     llm_base_url: str = "https://api.deepseek.com/v1"
     llm_model: str = "deepseek-chat"
+    # Fast model for query rewriting and "fast" answer mode; empty -> fall back to llm_model
+    llm_fast_model: str = ""
+
+    # Local answer cache (in-memory LRU + PostgreSQL persistence)
+    answer_cache_enabled: bool = True
+    answer_cache_lru_size: int = 512
 
     # PostgreSQL 16
     database_url: str = "postgresql+psycopg://hextech:hextech123@localhost:5432/hextech_rag"
@@ -52,6 +58,10 @@ class Settings(BaseSettings):
     # Safety & size limits
     max_upload_size_bytes: int = 30 * 1024 * 1024
     max_webpage_size_bytes: int = 10 * 1024 * 1024
+
+    @property
+    def effective_fast_model(self) -> str:
+        return (self.llm_fast_model or "").strip() or self.llm_model
 
     @property
     def data_dir(self) -> Path:

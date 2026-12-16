@@ -7,6 +7,7 @@ class RAGGraphState(TypedDict, total=False):
     # Input
     user_query: str
     answer_mode: Literal["fast", "detailed"]
+    match_context: dict[str, Any]
 
     # Query analysis & retry state
     search_query: str
