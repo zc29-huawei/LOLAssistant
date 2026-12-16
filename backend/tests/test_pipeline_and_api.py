@@ -723,7 +723,7 @@ def test_sse_streaming_and_fast_detailed_answer_modes(tmp_path: Path):
         stream_calls = [c for c in llm.calls if c["method"] == "stream_chat"]
         assert len(stream_calls) == 1
         assert "实战速览顾问" in stream_calls[0]["system_prompt"]
-        assert stream_calls[0]["max_tokens"] == 900
+        assert stream_calls[0]["max_tokens"] == 2048
 
         # 2. Detailed mode via /api/chat/ask
         res_det = client.post(
@@ -1142,7 +1142,7 @@ def test_phase2_fast_slow_model_routing_and_50ms_augment_cards(tmp_path: Path):
         assert len(llm.calls) == 1
         assert llm.calls[0]["method"] == "stream_chat"
         assert llm.calls[0]["model"] == "qwen-turbo"
-        assert llm.calls[0]["max_tokens"] == 900
+        assert llm.calls[0]["max_tokens"] == 2048
 
         # 2. Detailed mode uses strong llm_model (qwen-max)
         llm.calls.clear()

@@ -767,7 +767,7 @@ class RAGGraphNodes:
             max_tokens: int | None = None
         else:
             system_prompt = ADVICE_FAST_SYSTEM_PROMPT
-            max_tokens = 900
+            max_tokens = 2048
 
         if not selected_parents:
             route_decision = "structured_grounded"

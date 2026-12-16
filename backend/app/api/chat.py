@@ -325,6 +325,7 @@ def ask_advisor_stream(payload: AskRequest, request: Request):
 
                 t_gen = time.perf_counter()
                 parts: list[str] = []
+                empty_llm_response = False
                 for token in services.rag_nodes.stream_advice_tokens(
                     system_prompt=system_prompt,
                     user_prompt=user_prompt,
@@ -340,11 +341,20 @@ def ask_advisor_stream(payload: AskRequest, request: Request):
                 gen_ms = int((time.perf_counter() - t_gen) * 1000)
                 timings = dict(state.get("node_timings_ms") or {})
                 timings["generate_advice"] = gen_ms
-                state["final_answer"] = "".join(parts).strip()
+                final_text = "".join(parts).strip()
+                if not final_text:
+                    empty_llm_response = True
+                    final_text = (
+                        "> **提示**：本次云端大模型未返回正文内容（通常为思考/推理类模型思考过程耗尽输出上限或上游接口异常）。"
+                        "请点击右上角 **「强制重算」** 重试，或将 `.env` 中的 `LLM_FAST_MODEL` 切换为非思考快模型（如 `qwen-turbo` / `qwen-plus`）。"
+                    )
+                    yield _sse_event("delta", {"text": final_text})
+                state["final_answer"] = final_text
                 state["citations"] = citations
                 state["route_decision"] = route_decision
                 state["node_timings_ms"] = timings
             else:
+                empty_llm_response = False
                 fb_out = services.rag_nodes.generate_fallback(state)
                 state.update(fb_out)
                 yield _sse_event(
@@ -374,7 +384,8 @@ def ask_advisor_stream(payload: AskRequest, request: Request):
                 rerank_threshold=services.settings.rerank_score_threshold,
                 augment_cards=cards,
             )
-            _maybe_store_cache(services, payload, prepared, response)
+            if not empty_llm_response:
+                _maybe_store_cache(services, payload, prepared, response)
             yield _sse_event("done", response)
         except Exception as exc:
             logger.exception("[Chat][SSE] 流式问答执行异常 | query=%s", query)

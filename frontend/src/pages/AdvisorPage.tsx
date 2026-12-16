@@ -582,10 +582,14 @@ export function AdvisorPage() {
 
             {displayedAnswer ? (
               <MarkdownContent content={displayedAnswer} />
-            ) : (
+            ) : loading ? (
               <div className="flex items-center gap-2 text-xs text-slate-400">
                 <Loader2 className="h-3.5 w-3.5 animate-spin text-cyan-400" />
                 <span>{stageLabel || '大模型首字生成中...'}</span>
+              </div>
+            ) : (
+              <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 p-3 text-xs text-amber-200">
+                本次云端大模型返回正文为空，请点击右上角「强制重算」重试，或在 .env 中检查快模型配置。
               </div>
             )}
 

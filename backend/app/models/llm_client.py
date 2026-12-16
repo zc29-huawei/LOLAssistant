@@ -96,15 +96,31 @@ class LLMClient:
                 elapsed_ms,
             )
             raise
-        content = response.choices[0].message.content if response.choices else ""
+        msg = response.choices[0].message if response.choices else None
+        content = (msg.content if msg else "") or ""
+        reasoning = getattr(msg, "reasoning_content", None) or ""
+        finish_reason = response.choices[0].finish_reason if response.choices else None
+        if not content.strip() and max_tokens is not None and (reasoning or finish_reason == "length"):
+            logger.warning(
+                "[LLM] 模型思考耗时耗尽 max_tokens=%s (reasoning_chars=%d, finish_reason=%s)，自动取消上限重试 | model=%s",
+                max_tokens,
+                len(reasoning),
+                finish_reason,
+                use_model,
+            )
+            kwargs.pop("max_tokens", None)
+            response = client.chat.completions.create(**kwargs)
+            msg = response.choices[0].message if response.choices else None
+            content = (msg.content if msg else "") or ""
         elapsed_ms = int((time.perf_counter() - t0) * 1000)
         logger.info(
-            "[LLM] 云端大模型返回成功 | model=%s | output_chars=%d | elapsed=%dms",
+            "[LLM] 云端大模型返回成功 | model=%s | output_chars=%d | reasoning_chars=%d | elapsed=%dms",
             use_model,
-            len(content or ""),
+            len(content),
+            len(reasoning),
             elapsed_ms,
         )
-        return (content or "").strip()
+        return content.strip()
 
     def stream_chat(
         self,
@@ -142,12 +158,23 @@ class LLMClient:
         }
         if max_tokens is not None:
             kwargs["max_tokens"] = max_tokens
-        try:
-            stream = client.chat.completions.create(**kwargs)
+        reasoning_chars = 0
+        finish_reason: str | None = None
+
+        def _consume_stream(req_kwargs: dict) -> Iterator[str]:
+            nonlocal first_token_ms, output_chars, reasoning_chars, finish_reason
+            stream = client.chat.completions.create(**req_kwargs)
             for chunk in stream:
                 if not chunk.choices:
                     continue
-                delta = chunk.choices[0].delta.content
+                choice = chunk.choices[0]
+                if choice.finish_reason:
+                    finish_reason = choice.finish_reason
+                delta_obj = choice.delta
+                r_part = getattr(delta_obj, "reasoning_content", None)
+                if r_part:
+                    reasoning_chars += len(r_part)
+                delta = delta_obj.content
                 if delta:
                     if first_token_ms is None:
                         first_token_ms = int((time.perf_counter() - t0) * 1000)
@@ -158,6 +185,20 @@ class LLMClient:
                         )
                     output_chars += len(delta)
                     yield delta
+
+        try:
+            yield from _consume_stream(kwargs)
+            if output_chars == 0 and max_tokens is not None and (reasoning_chars > 0 or finish_reason == "length"):
+                logger.warning(
+                    "[LLM] 流式输出正文为空（思考耗尽 max_tokens=%s, reasoning_chars=%d, finish_reason=%s），自动取消上限重试 | model=%s",
+                    max_tokens,
+                    reasoning_chars,
+                    finish_reason,
+                    use_model,
+                )
+                retry_kwargs = dict(kwargs)
+                retry_kwargs.pop("max_tokens", None)
+                yield from _consume_stream(retry_kwargs)
         except Exception:
             elapsed_ms = int((time.perf_counter() - t0) * 1000)
             logger.exception(
@@ -169,9 +210,11 @@ class LLMClient:
             raise
         elapsed_ms = int((time.perf_counter() - t0) * 1000)
         logger.info(
-            "[LLM] 云端大模型流式完成 | model=%s | output_chars=%d | ttft=%sms | elapsed=%dms",
+            "[LLM] 云端大模型流式完成 | model=%s | output_chars=%d | reasoning_chars=%d | finish=%s | ttft=%sms | elapsed=%dms",
             use_model,
             output_chars,
+            reasoning_chars,
+            finish_reason or "-",
             first_token_ms if first_token_ms is not None else "-",
             elapsed_ms,
         )
