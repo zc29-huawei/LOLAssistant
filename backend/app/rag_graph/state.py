@@ -6,6 +6,7 @@ from typing import Any, Literal, TypedDict
 class RAGGraphState(TypedDict, total=False):
     # Input
     user_query: str
+    answer_mode: Literal["fast", "detailed"]
 
     # Query analysis & retry state
     search_query: str

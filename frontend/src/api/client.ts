@@ -130,9 +130,12 @@ export interface TracePayload {
   rerank_threshold: number
 }
 
+export type AnswerMode = 'fast' | 'detailed'
+
 export interface AskResponse {
   trace_id: string
   user_query: string
+  answer_mode?: AnswerMode
   route_decision: 'answered' | 'retried_and_answered' | 'fallback_no_evidence' | string
   final_answer: string
   citations: CitationItem[]
@@ -224,12 +227,95 @@ export const api = {
       { method: 'DELETE' },
     ),
 
-  askAdvisor: (query: string) =>
+  askAdvisor: (query: string, answerMode: AnswerMode = 'fast') =>
     requestJson<AskResponse>('/api/chat/ask', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ query }),
+      body: JSON.stringify({ query, answer_mode: answerMode }),
     }),
+
+  askAdvisorStream: async (
+    query: string,
+    answerMode: AnswerMode,
+    handlers: {
+      signal?: AbortSignal
+      onStage?: (data: { node: string; label: string }) => void
+      onCitations?: (data: { route_decision: string; citations: CitationItem[] }) => void
+      onDelta?: (text: string) => void
+      onDone?: (resp: AskResponse) => void
+    },
+  ): Promise<void> => {
+    const res = await fetch('/api/chat/ask-stream', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ query, answer_mode: answerMode }),
+      signal: handlers.signal,
+    })
+    if (!res.ok) {
+      let msg = `请求失败 (${res.status})`
+      try {
+        const data = await res.json()
+        if (data?.detail) msg = String(data.detail)
+      } catch {
+        // ignore
+      }
+      throw new Error(msg)
+    }
+    if (!res.body) {
+      throw new Error('浏览器不支持流式响应读取。')
+    }
+
+    const reader = res.body.getReader()
+    const decoder = new TextDecoder('utf-8')
+    let buffer = ''
+    let receivedDone = false
+
+    const dispatchEvent = (rawBlock: string) => {
+      const lines = rawBlock.split(/\r?\n/)
+      let eventName = 'message'
+      const dataLines: string[] = []
+      for (const line of lines) {
+        if (line.startsWith('event:')) {
+          eventName = line.slice(6).trim()
+        } else if (line.startsWith('data:')) {
+          dataLines.push(line.slice(5).trimStart())
+        }
+      }
+      if (dataLines.length === 0) return
+      const payload = JSON.parse(dataLines.join('\n'))
+      if (eventName === 'stage') {
+        handlers.onStage?.(payload)
+      } else if (eventName === 'citations') {
+        handlers.onCitations?.(payload)
+      } else if (eventName === 'delta') {
+        handlers.onDelta?.(String(payload.text ?? ''))
+      } else if (eventName === 'done') {
+        receivedDone = true
+        handlers.onDone?.(payload as AskResponse)
+      } else if (eventName === 'error') {
+        throw new Error(String(payload.detail ?? '流式问答执行失败'))
+      }
+    }
+
+    while (true) {
+      const { value, done } = await reader.read()
+      if (done) break
+      buffer += decoder.decode(value, { stream: true })
+      const blocks = buffer.split(/\r?\n\r?\n/)
+      buffer = blocks.pop() ?? ''
+      for (const block of blocks) {
+        if (block.trim()) {
+          dispatchEvent(block)
+        }
+      }
+    }
+    if (buffer.trim()) {
+      dispatchEvent(buffer)
+    }
+    if (!receivedDone) {
+      throw new Error('流式连接意外中断，未收到完整结束信号。')
+    }
+  },
 
   listTraces: (routeDecision?: string) => {
     const qs = routeDecision ? `?route_decision=${encodeURIComponent(routeDecision)}` : ''

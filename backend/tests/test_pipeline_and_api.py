@@ -613,3 +613,138 @@ def test_lazy_model_loaders_are_thread_safe(monkeypatch: pytest.MonkeyPatch):
     assert rr_init_count == 1
     assert len({id(obj) for obj in emb_results}) == 1
     assert len({id(obj) for obj in rr_results}) == 1
+
+
+def test_sse_streaming_and_fast_detailed_answer_modes(tmp_path: Path):
+    import json
+
+    class StreamingSpyLLM(FakeLLMClient):
+        def __init__(self):
+            self.calls: list[dict] = []
+
+        def chat(
+            self,
+            system_prompt: str,
+            user_prompt: str,
+            temperature: float = 0.2,
+            max_tokens: int | None = None,
+        ) -> str:
+            self.calls.append(
+                {"method": "chat", "system_prompt": system_prompt, "max_tokens": max_tokens}
+            )
+            return super().chat(system_prompt, user_prompt, temperature)
+
+        def stream_chat(
+            self,
+            system_prompt: str,
+            user_prompt: str,
+            temperature: float = 0.2,
+            max_tokens: int | None = None,
+        ):
+            self.calls.append(
+                {
+                    "method": "stream_chat",
+                    "system_prompt": system_prompt,
+                    "max_tokens": max_tokens,
+                }
+            )
+            yield "### 一、直接结论\n"
+            yield "首选 **珠光护手** [1]。\n"
+
+    sub = tmp_path / "sse"
+    settings = Settings(
+        project_root=sub,
+        database_url=f"sqlite:///{(sub / 'sse.db').as_posix()}",
+        qdrant_mode="memory",
+        qdrant_collection="hextech_sse_test",
+        embedding_dim=1024,
+        rerank_score_threshold=0.2,
+    )
+    llm = StreamingSpyLLM()
+    app = create_app(
+        settings=settings,
+        qdrant_store=QdrantStore(settings=settings),
+        embedder=DeterministicEmbedder(dim=1024),
+        reranker=LexicalOverlapReranker(),
+        llm_client=llm,
+    )
+
+    sample_md = (
+        "# 拉克丝海克斯攻略\n\n## 拉克丝\n\n"
+        "珠光护手让拉克丝QER技能暴击，尤里卡提供高额技能急速。"
+    ).encode("utf-8")
+
+    def _parse_sse(raw_text: str) -> list[tuple[str, dict]]:
+        events: list[tuple[str, dict]] = []
+        for block in raw_text.strip().split("\n\n"):
+            if not block.strip():
+                continue
+            ev_name = ""
+            data_str = ""
+            for line in block.splitlines():
+                if line.startswith("event:"):
+                    ev_name = line[6:].strip()
+                elif line.startswith("data:"):
+                    data_str = line[5:].strip()
+            if ev_name and data_str:
+                events.append((ev_name, json.loads(data_str)))
+        return events
+
+    with TestClient(app) as client:
+        assert (
+            client.post(
+                "/api/documents/upload",
+                files={"file": ("lux.md", sample_md, "text/markdown")},
+            ).status_code
+            == 200
+        )
+
+        # 1. Fast mode via SSE stream
+        res_fast = client.post(
+            "/api/chat/ask-stream",
+            json={"query": "拉克丝刷出珠光护手和尤里卡怎么选？", "answer_mode": "fast"},
+        )
+        assert res_fast.status_code == 200
+        assert res_fast.headers["content-type"].startswith("text/event-stream")
+        fast_events = _parse_sse(res_fast.text)
+        ev_names = [name for name, _ in fast_events]
+        assert "stage" in ev_names
+        assert "citations" in ev_names
+        assert ev_names.count("delta") == 2
+        assert ev_names[-1] == "done"
+
+        done_payload = fast_events[-1][1]
+        assert done_payload["answer_mode"] == "fast"
+        assert done_payload["route_decision"] in ("answered", "retried_and_answered")
+        assert done_payload["final_answer"] == "### 一、直接结论\n首选 **珠光护手** [1]。"
+        assert done_payload["trace_id"]
+
+        stream_calls = [c for c in llm.calls if c["method"] == "stream_chat"]
+        assert len(stream_calls) == 1
+        assert "实战速览顾问" in stream_calls[0]["system_prompt"]
+        assert stream_calls[0]["max_tokens"] == 900
+
+        # 2. Detailed mode via /api/chat/ask
+        res_det = client.post(
+            "/api/chat/ask",
+            json={"query": "拉克丝刷出珠光护手和尤里卡怎么选？", "answer_mode": "detailed"},
+        )
+        assert res_det.status_code == 200
+        assert res_det.json()["answer_mode"] == "detailed"
+        det_calls = [c for c in llm.calls if c["method"] == "chat" and "资深攻略顾问" in c["system_prompt"]]
+        assert len(det_calls) == 1
+        assert det_calls[0]["max_tokens"] is None
+
+        # 3. Fallback path via SSE stream
+        res_fb = client.post(
+            "/api/chat/ask-stream",
+            json={"query": "完全不存在的星际战舰问题", "answer_mode": "fast"},
+        )
+        assert res_fb.status_code == 200
+        fb_events = _parse_sse(res_fb.text)
+        assert fb_events[-1][0] == "done"
+        assert fb_events[-1][1]["route_decision"] == "fallback_no_evidence"
+        assert fb_events[-1][1]["citations"] == []
+
+        with app.state.services.session_factory() as db:
+            assert db.scalar(select(func.count(QueryTrace.id))) == 3

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import time
+from collections.abc import Iterator
 from typing import Any
 
 from sqlalchemy import select
@@ -14,7 +15,8 @@ from app.models.bge_embedder import EmbedderProtocol
 from app.models.bge_reranker import RerankerProtocol
 from app.models.llm_client import LLMClientProtocol
 from app.rag_graph.prompts import (
-    ADVICE_SYSTEM_PROMPT,
+    ADVICE_DETAILED_SYSTEM_PROMPT,
+    ADVICE_FAST_SYSTEM_PROMPT,
     LOL_ALIAS_MAP,
     QUERY_NORMALIZE_SYSTEM,
     QUERY_RETRY_SYSTEM,
@@ -374,10 +376,12 @@ class RAGGraphNodes:
             return "generate_fallback"
         return "retrieve_children"
 
-    def generate_advice(self, state: RAGGraphState) -> dict[str, Any]:
-        t0 = time.perf_counter()
+    def prepare_advice_context(
+        self, state: RAGGraphState
+    ) -> tuple[str, str, int | None, list[dict[str, Any]], str]:
         user_query = state["user_query"]
         selected_parents = state.get("selected_parents") or []
+        answer_mode = state.get("answer_mode") or "fast"
 
         evidence_blocks: list[str] = []
         citations: list[dict[str, Any]] = []
@@ -402,33 +406,111 @@ class RAGGraphNodes:
 
         evidence_text = "\n\n---\n\n".join(evidence_blocks)
         user_prompt = f"玩家问题：{user_query}\n\n【知识库参考证据】\n{evidence_text}"
-
-        logger.info(
-            "[RAG][generate_advice] 开始生成海克斯建议 | 证据父块=%d | llm_configured=%s",
-            len(selected_parents),
-            self.llm_client.is_configured(),
-        )
-        if self.llm_client.is_configured():
-            answer = self.llm_client.chat(
-                system_prompt=ADVICE_SYSTEM_PROMPT,
-                user_prompt=user_prompt,
-                temperature=0.2,
-            )
+        if answer_mode == "detailed":
+            system_prompt = ADVICE_DETAILED_SYSTEM_PROMPT
+            max_tokens: int | None = None
         else:
-            # Graceful degraded response when LLM_API_KEY is not configured yet
-            summary_lines = [
-                "> **提示**：尚未在 `.env` 中配置 `LLM_API_KEY`，当前已完整跑通「混合检索 → PG 父块召回 → 本地 Rerank 重排」链路，以下直接展示高分参考证据原文，配置 API Key 后将由大模型生成完整总结建议。",
-                "",
-            ]
-            for c in citations:
-                summary_lines.append(
-                    f"- **[{c['index']}] 《{c['doc_title']}》 · {c['section_path']}**（重排得分 `{c['rerank_score']:.4f}`）\n  {c['snippet']}..."
-                )
-            answer = "\n".join(summary_lines)
+            system_prompt = ADVICE_FAST_SYSTEM_PROMPT
+            max_tokens = 900
 
         route_decision = (
             "retried_and_answered" if state.get("retry_count", 0) > 0 else "answered"
         )
+        return system_prompt, user_prompt, max_tokens, citations, route_decision
+
+    @staticmethod
+    def _build_unconfigured_llm_summary(citations: list[dict[str, Any]]) -> str:
+        summary_lines = [
+            "> **提示**：尚未在 `.env` 中配置 `LLM_API_KEY`，当前已完整跑通「混合检索 → PG 父块召回 → 本地 Rerank 重排」链路，以下直接展示高分参考证据原文，配置 API Key 后将由大模型生成完整总结建议。",
+            "",
+        ]
+        for c in citations:
+            summary_lines.append(
+                f"- **[{c['index']}] 《{c['doc_title']}》 · {c['section_path']}**（重排得分 `{c['rerank_score']:.4f}`）\n  {c['snippet']}..."
+            )
+        return "\n".join(summary_lines)
+
+    def stream_advice_tokens(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        max_tokens: int | None,
+        citations: list[dict[str, Any]],
+    ) -> Iterator[str]:
+        if not self.llm_client.is_configured():
+            yield self._build_unconfigured_llm_summary(citations)
+            return
+
+        stream_fn = getattr(self.llm_client, "stream_chat", None)
+        if callable(stream_fn):
+            if max_tokens is not None:
+                yield from stream_fn(
+                    system_prompt=system_prompt,
+                    user_prompt=user_prompt,
+                    temperature=0.2,
+                    max_tokens=max_tokens,
+                )
+            else:
+                yield from stream_fn(
+                    system_prompt=system_prompt,
+                    user_prompt=user_prompt,
+                    temperature=0.2,
+                )
+            return
+
+        # Fallback for mock clients implementing only synchronous chat()
+        if max_tokens is not None:
+            yield self.llm_client.chat(
+                system_prompt=system_prompt,
+                user_prompt=user_prompt,
+                temperature=0.2,
+                max_tokens=max_tokens,
+            )
+        else:
+            yield self.llm_client.chat(
+                system_prompt=system_prompt,
+                user_prompt=user_prompt,
+                temperature=0.2,
+            )
+
+    def generate_advice(self, state: RAGGraphState) -> dict[str, Any]:
+        t0 = time.perf_counter()
+        selected_parents = state.get("selected_parents") or []
+        answer_mode = state.get("answer_mode") or "fast"
+        system_prompt, user_prompt, max_tokens, citations, route_decision = (
+            self.prepare_advice_context(state)
+        )
+
+        logger.info(
+            "[RAG][generate_advice] 开始生成海克斯建议 | mode=%s | 证据父块=%d | llm_configured=%s",
+            answer_mode,
+            len(selected_parents),
+            self.llm_client.is_configured(),
+        )
+        if self.llm_client.is_configured():
+            if max_tokens is not None:
+                try:
+                    answer = self.llm_client.chat(
+                        system_prompt=system_prompt,
+                        user_prompt=user_prompt,
+                        temperature=0.2,
+                        max_tokens=max_tokens,
+                    )
+                except TypeError:
+                    answer = self.llm_client.chat(
+                        system_prompt=system_prompt,
+                        user_prompt=user_prompt,
+                        temperature=0.2,
+                    )
+            else:
+                answer = self.llm_client.chat(
+                    system_prompt=system_prompt,
+                    user_prompt=user_prompt,
+                    temperature=0.2,
+                )
+        else:
+            answer = self._build_unconfigured_llm_summary(citations)
+
         elapsed_ms = int((time.perf_counter() - t0) * 1000)
         timings = dict(state.get("node_timings_ms") or {})
         timings["generate_advice"] = elapsed_ms
