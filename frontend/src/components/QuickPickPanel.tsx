@@ -193,7 +193,7 @@ export function QuickPickPanel({
       .map((a) => ({ a, score: matchAugment(a, q) }))
       .filter((x) => x.score < 99)
       .sort((x, y) => x.score - y.score || x.a.name_zh.localeCompare(y.a.name_zh, 'zh-CN'))
-    return scored.slice(0, 18).map((x) => x.a)
+    return scored.slice(0, q ? 30 : 80).map((x) => x.a)
   }, [augments, augQuery, rarityFilter])
 
   const pickAugment = useCallback(

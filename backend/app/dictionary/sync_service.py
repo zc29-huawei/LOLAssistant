@@ -101,30 +101,39 @@ class DictionarySyncService:
         return self.settings.dictionary_snapshot_dir / "latest_dictionary.json"
 
     def ensure_seeded(self, db: Session) -> dict[str, int]:
-        champ_count = db.scalar(select(func.count(Champion.id))) or 0
-        aug_count = db.scalar(select(func.count(Augment.id))) or 0
-        if champ_count > 0 and aug_count > 0:
-            return {
-                "champions": int(champ_count),
-                "items": int(db.scalar(select(func.count(GameItem.id))) or 0),
-                "augments": int(aug_count),
-                "stats": int(db.scalar(select(func.count(HeroAugmentStat.id))) or 0),
-            }
+        champ_count = int(db.scalar(select(func.count(Champion.id))) or 0)
+        aug_count = int(db.scalar(select(func.count(Augment.id))) or 0)
 
+        # If a richer offline snapshot exists while PG only holds the minimal built-in seed,
+        # automatically upgrade PG from the snapshot (preserving custom overrides).
         if self.snapshot_path.is_file():
             try:
                 payload = json.loads(self.snapshot_path.read_text(encoding="utf-8"))
-                counts = self._apply_snapshot_payload(db, payload, overwrite_custom=False)
-                logger.info(
-                    "[Dictionary] 已从本地快照自动加载三引擎词典 | champions=%d | items=%d | augments=%d | stats=%d",
-                    counts["champions"],
-                    counts["items"],
-                    counts["augments"],
-                    counts["stats"],
-                )
-                return counts
+                snap_champs = len(payload.get("champions") or [])
+                snap_augs = len(payload.get("augments") or [])
+                if champ_count == 0 or aug_count == 0 or (
+                    (champ_count < 50 and snap_champs >= 100)
+                    or (aug_count < 50 and snap_augs >= 100)
+                ):
+                    counts = self._apply_snapshot_payload(db, payload, overwrite_custom=False)
+                    logger.info(
+                        "[Dictionary] 已从本地全量快照加载/升级三引擎词典 | champions=%d | items=%d | augments=%d | stats=%d",
+                        counts["champions"],
+                        counts["items"],
+                        counts["augments"],
+                        counts["stats"],
+                    )
+                    return counts
             except Exception:
                 logger.exception("[Dictionary] 读取本地快照失败，降级使用内置种子词典")
+
+        if champ_count > 0 and aug_count > 0:
+            return {
+                "champions": champ_count,
+                "items": int(db.scalar(select(func.count(GameItem.id))) or 0),
+                "augments": aug_count,
+                "stats": int(db.scalar(select(func.count(HeroAugmentStat.id))) or 0),
+            }
 
         counts = self._apply_snapshot_payload(
             db,
